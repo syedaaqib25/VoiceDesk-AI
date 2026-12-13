@@ -1,0 +1,56 @@
+# Self-contained GitHub repository ignores for VoiceDesk AI (teler-ai-agent)
+# Secrets & local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+local.properties
+secrets.*
+
+# Python / FastAPI backend
+backend/.venv/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Node.js / Next.js frontend
+frontend/node_modules/
+node_modules/
+frontend/.next/
+.next/
+frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo
+coverage/
+
+# Local SQLite database & WAL files
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Tooling & OS artifacts
+.playwright-cli/
+.taste-skill/
+*.log
+desktop.ini
+Thumbs.db
+.DS_Store
+
+docs/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+DESIGN.md
+DECISIONS.md
+SPEC.md
+TASK_PLAN.md
+STATE.md
+PROGRESS.md
