@@ -6,8 +6,8 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { deletePlaybook, generatePlaybook } from "@/lib/api";
 import type { Playbook } from "@/lib/types";
 
-export function CreateAgentButton({ onClick }: { onClick: () => void }) {
-  return <button type="button" className="agent-action primary" aria-haspopup="dialog" onClick={onClick}>
+export function CreateAgentButton({ onClick, disabled }: { disabled?: boolean; onClick: () => void }) {
+  return <button type="button" className="agent-action primary" disabled={disabled} aria-haspopup="dialog" onClick={onClick}>
     <AudioLines aria-hidden="true" size={16} /> Create Agent with AI
   </button>;
 }

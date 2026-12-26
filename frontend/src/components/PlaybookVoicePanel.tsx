@@ -1,7 +1,7 @@
 "use client";
 
 import { Plus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { CreateAgentButton } from "@/components/AgentDialog";
 import { Waveform } from "@/components/VoicePipeline";
@@ -15,7 +15,20 @@ interface PlaybookVoicePanelProps {
   voices: VoiceOption[];
   onSaved: () => Promise<void>;
   initialSlug: string;
+  blocked?: boolean;
   onAgentAction: (target: Playbook | "create") => void;
+}
+
+function validateFaq(text: string) {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value === null || typeof value !== "object") {
+      return { error: "Use a JSON object or array." };
+    }
+    return { value };
+  } catch {
+    return { error: "Invalid JSON. Check quotes, commas and brackets." };
+  }
 }
 
 export function PlaybookVoicePanel({
@@ -24,7 +37,7 @@ export function PlaybookVoicePanel({
   voices,
   onSaved,
   initialSlug,
-  onAgentAction,
+  onAgentAction, blocked,
 }: PlaybookVoicePanelProps) {
   const [selectedSlug, setSelectedSlug] = useState(initialSlug || activePlaybook?.slug || "");
   const [creatingNew, setCreatingNew] = useState(false);
@@ -37,6 +50,8 @@ export function PlaybookVoicePanel({
   const [closeHour, setCloseHour] = useState("18");
   const [slotMinutes, setSlotMinutes] = useState("30");
   const [faqJson, setFaqJson] = useState("{}");
+  const faq = useMemo(() => validateFaq(faqJson), [faqJson]);
+  const editedSlug = useRef("");
   const [voiceName, setVoiceName] = useState("Aoede");
   const [customVoiceMode, setCustomVoiceMode] = useState(false);
   const [languageCode, setLanguageCode] = useState("en-US");
@@ -48,6 +63,9 @@ export function PlaybookVoicePanel({
   const [avgTicket, setAvgTicket] = useState("1500");
   const [greeting, setGreeting] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
+  const greetingCount = Array.from(greeting).length;
+  const promptCount = Array.from(systemPrompt).length;
+  const tooLong = greetingCount > 500 || promptCount > 4000;
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
@@ -61,13 +79,15 @@ export function PlaybookVoicePanel({
   }, [activePlaybook, selectedSlug]);
 
   useEffect(() => {
-    if (!current || creatingNew) return;
+    // Background call events refresh playbooks even while the operator is typing.
+    if (!current || creatingNew || current.slug === editedSlug.current) return;
+    editedSlug.current = "";
     setBusinessName(current.business_name);
     setCurrency(current.currency);
     setOpenHour(String(current.open_hour));
     setCloseHour(String(current.close_hour));
     setSlotMinutes(String(current.slot_minutes));
-    setFaqJson(current.faq_json);
+    setFaqJson(current.faq_json ?? "{}");
     setVoiceName(current.voice_name);
     const known = voices.some((v) => v.voice_name === current.voice_name);
     setCustomVoiceMode(!known && voices.length > 0);
@@ -76,20 +96,22 @@ export function PlaybookVoicePanel({
     setHandoffNumber(current.handoff_number);
     setAllowHandoff(current.allow_human_handoff);
     setAvgTicket(String(current.avg_ticket_value));
-    setGreeting(current.greeting);
-    setSystemPrompt(current.system_prompt);
+    setGreeting(current.greeting ?? "");
+    setSystemPrompt(current.system_prompt ?? "");
     setNotice(null);
   }, [current, voices, creatingNew]);
 
   if (!current) {
     return (
       <div className="border border-[var(--border-subtle)] bg-[var(--surface-panel)] rounded-lg p-6 text-sm text-[var(--text-secondary)]">
-        No playbooks loaded yet.
+        <strong className="empty-title">No playbooks loaded yet.</strong>
+        Create an agent to set its voice, greeting and handoff rules.
       </div>
     );
   }
 
   function enterCreateMode() {
+    editedSlug.current = "";
     setCreatingNew(true);
     setNewSlug("");
     setNewName("");
@@ -110,7 +132,7 @@ export function PlaybookVoicePanel({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (!current) return;
+    if (!current || faq.error || tooLong || saving) return;
     if (invalidLocale) {
       document.getElementById("pb-lang")?.focus();
       return;
@@ -118,7 +140,6 @@ export function PlaybookVoicePanel({
     setSaving(true);
     setNotice(null);
     try {
-      JSON.parse(faqJson);
       if (creatingNew) {
         const cleanSlug =
           newSlug
@@ -165,6 +186,7 @@ export function PlaybookVoicePanel({
           greeting,
           system_prompt: systemPrompt,
         });
+        editedSlug.current = "";
         await onSaved();
         setNotice({ kind: "ok", text: `Saved voice & playbook configuration for ${current.name}` });
       }
@@ -179,9 +201,10 @@ export function PlaybookVoicePanel({
   }
 
   return (
-    <div className="playbook-settings grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-6 items-start">
+    <div className="playbook-settings">
       <form
         onSubmit={handleSave}
+        onChange={() => { if (!creatingNew) editedSlug.current = current.slug; }}
         className="border border-[var(--border-subtle)] bg-[var(--surface-panel)] rounded-lg p-5 flex flex-col gap-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
@@ -190,7 +213,7 @@ export function PlaybookVoicePanel({
               AI Voice, Persona &amp; Human Forwarding
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Select a vertical preset or customize any voice ID, language, prompt, and escalation target.
+              Choose a playbook, then set how the agent greets callers and when it transfers a call.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -208,7 +231,7 @@ export function PlaybookVoicePanel({
                     </option>
                   ))}
                 </select>
-                <CreateAgentButton onClick={() => onAgentAction("create")} />
+                <CreateAgentButton disabled={blocked} onClick={() => onAgentAction("create")} />
                 {playbooks.length > 1 && (
                   <button type="button" className="agent-action danger" aria-haspopup="dialog"
                     disabled={saving} onClick={() => onAgentAction(current)}>
@@ -475,11 +498,12 @@ export function PlaybookVoicePanel({
         </div>
 
         <div>
-          <label htmlFor="pb-greeting" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-            Opening greeting
-          </label>
+          <div className="editor-heading">
+            <label htmlFor="pb-greeting">Opening greeting</label>
+            <span className="font-mono" id="greeting-count" data-error={greetingCount > 500}>{greetingCount}/500</span>
+          </div>
           <input
-            id="pb-greeting"
+            id="pb-greeting" aria-describedby="greeting-count" aria-invalid={greetingCount > 500}
             type="text"
             value={greeting}
             onChange={(e) => setGreeting(e.target.value)}
@@ -488,11 +512,12 @@ export function PlaybookVoicePanel({
         </div>
 
         <div>
-          <label htmlFor="pb-prompt" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-            System instructions &amp; personality
-          </label>
+          <div className="editor-heading">
+            <label htmlFor="pb-prompt">System instructions &amp; personality</label>
+            <span className="font-mono" id="prompt-count" data-error={promptCount > 4000}>{promptCount}/4000</span>
+          </div>
           <textarea
-            id="pb-prompt"
+            id="pb-prompt" aria-describedby="prompt-count" aria-invalid={promptCount > 4000}
             rows={4}
             value={systemPrompt}
             onChange={(e) => setSystemPrompt(e.target.value)}
@@ -501,16 +526,23 @@ export function PlaybookVoicePanel({
         </div>
 
         <div>
-          <label htmlFor="pb-faq" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-            Business FAQ &amp; pricing JSON
-          </label>
+          <div className="editor-heading">
+            <label htmlFor="pb-faq">Business FAQ &amp; pricing JSON</label>
+            <button type="button" className="desk-btn" disabled={saving || !!faq.error}
+              onClick={() => {
+                if (!creatingNew) editedSlug.current = current.slug;
+                setFaqJson(JSON.stringify(faq.value, null, 2));
+                setNotice(null);
+              }}>Format JSON</button>
+          </div>
           <textarea
-            id="pb-faq"
+            id="pb-faq" aria-describedby="faq-status" aria-invalid={!!faq.error} spellCheck={false}
             rows={3}
             value={faqJson}
             onChange={(e) => setFaqJson(e.target.value)}
             className="w-full p-3 text-xs font-mono bg-[var(--surface-base)] border border-[var(--border-strong)] rounded text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
           />
+          <p id="faq-status" aria-live="polite" data-error={!!faq.error}>{faq.error || "Valid JSON"}</p>
         </div>
 
         {notice && (
@@ -531,7 +563,7 @@ export function PlaybookVoicePanel({
         <div className="flex justify-end">
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || !!faq.error || tooLong}
             className="h-9 px-4 text-sm font-medium rounded bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
           >
             {saving
@@ -546,13 +578,13 @@ export function PlaybookVoicePanel({
       {/* Live Preview */}
       <aside aria-label="Agent preview" className="agent-preview border border-[var(--border-subtle)] bg-[var(--surface-panel)] rounded-lg p-4 flex flex-col gap-3">
         <h3 className="text-sm font-medium text-[var(--text-primary)] border-b border-[var(--border-subtle)] pb-2.5">
-          Live Call Behavior Preview
+          Call behavior preview
         </h3>
         <div className="voice-profile"><div><small>Voice preview</small><strong>{voiceName || "Custom voice"}</strong></div><Waveform/></div>
         <div className="text-xs space-y-2.5">
           <div className="flex justify-between">
-            <span className="text-[var(--text-muted)]">Selected voice</span>
-            <span className="font-mono text-[var(--text-primary)]">{voiceName}</span>
+            <span className="text-[var(--text-muted)]">Business</span>
+            <span className="text-right">{businessName || "—"}</span>
           </div>
           <div className="language-preview">
             <span className="text-[var(--text-muted)]">Language</span>
@@ -561,11 +593,11 @@ export function PlaybookVoicePanel({
           <div className="flex justify-between">
             <span className="text-[var(--text-muted)]">Human forwarding</span>
             <span className="font-mono text-[var(--text-primary)]">
-              {allowHandoff ? handoffNumber.trim() || "Enabled (.env fallback)" : "Disabled"}
+              {allowHandoff ? handoffNumber.trim() || "Default number" : "Disabled"}
             </span>
           </div>
           <div className="pt-2 border-t border-[var(--border-subtle)]">
-            <div className="text-[var(--text-muted)] mb-1">Saved greeting</div>
+            <div className="text-[var(--text-muted)] mb-1">Greeting preview</div>
             <p className="text-[var(--text-secondary)] leading-relaxed bg-[var(--surface-base)] border border-[var(--border-subtle)] rounded p-2.5">
               “{greeting}”
             </p>

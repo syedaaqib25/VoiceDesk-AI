@@ -378,3 +378,177 @@ def test_direct_dial_is_server_configured_and_signed(client, settings):
     result = flow()
     assert result.headers["cache-control"] == "no-store"
     assert result.json() == CallFlow.dial(settings.human_handoff_number, timeout=30)
+
+
+def _workspace(client, slug, mode="managed", status="active"):
+    from app.seed import DEFAULT_PLAYBOOKS
+
+    db = client.app.state.database
+    with db.connect() as conn:
+        tenant_id = conn.execute(
+            """INSERT INTO tenants(slug,business_name,industry,billing_mode,status,
+               terms_accepted_at,created_at,updated_at)
+               VALUES(?,?,'Dental',?,?,'now','now','now')""",
+            (slug, slug, mode, status),
+        ).lastrowid
+    workspace = db.for_tenant(tenant_id)
+    workspace.insert_playbook_if_missing(DEFAULT_PLAYBOOKS[0], is_active=True)
+    return workspace
+
+
+def _post_signed(client, path, event, key="test-only"):
+    body = json.dumps(event).encode()
+    stamp = str(int(time.time()))
+    signature = hmac.digest(key.encode(), stamp.encode() + b"." + body, "sha256").hex()
+    return client.post(
+        path,
+        content=body,
+        headers={
+            "X-Teler-Timestamp": stamp,
+            "X-Teler-Signature": signature,
+            "X-Teler-Event-Id": event.get("id", ""),
+        },
+    )
+
+
+def test_managed_did_routing_and_metering(client, settings):
+    import secrets
+
+    from app.services.webhook_security import valid_media_token
+
+    settings.ops_api_token = secrets.token_urlsafe()
+    auth = {"X-Ops-Token": settings.ops_api_token}
+    db = _workspace(client, "managed-one", status="pending_setup")
+    _workspace(client, "managed-two")
+    did = "+12025550141"
+    admin = "/api/v1/admin/tenants/"
+    route = admin + "managed-one/telephony"
+    assert client.patch(route, headers=auth, json={"managed_did_number": did}).is_success
+    assert db.route()["managed_did_number"] == db.tenant()["managed_did_number"] == did
+    assert (
+        client.patch(
+            admin + "managed-two", headers=auth, json={"managed_did_number": did}
+        ).status_code
+        == 409
+    )
+    flow = "/api/v1/teler/flow"
+    event = {"call_id": "cs_managed", "to_number": did}
+    assert _post_signed(client, flow, event).status_code == 403
+    assert client.patch(
+        admin + "managed-one", headers=auth, json={"status": "active", "monthly_minute_cap": 2}
+    ).is_success
+    response = _post_signed(client, flow, event)
+    assert response.status_code == 200
+    token = response.json()["ws_url"].split("?token=")[1]
+    assert valid_media_token(settings.teler_webhook_secret, token, "cs_managed", db.tenant_id)
+    assert not valid_media_token(settings.teler_webhook_secret, token, "cs_managed", 1)
+    assert not valid_media_token(settings.teler_webhook_secret, token, "other", db.tenant_id)
+    assert _post_signed(client, flow, event).is_success
+    other = {"call_id": "cs_other", "data": {"from_number": did, "direction": "outbound"}}
+    assert _post_signed(client, flow, other).status_code == 429
+    assert _post_signed(client, flow, {"call_id": "legacy"}).is_success
+    done = {
+        "type": "call.completed",
+        "id": "complete_one",
+        "data": {"call_id": "cs_managed", "duration_seconds": 61},
+    }
+    assert _post_signed(client, HOOK, done).json() == {"duplicate": False}
+    assert _post_signed(client, HOOK, done).json() == {"duplicate": True}
+    assert _post_signed(client, HOOK, dict(done, id="complete_again")).is_success
+    assert db.usage() == (0, 2)
+    assert db.get_call("cs_managed").status == "completed"
+    assert client.app.state.database.list_calls() == []
+    assert _post_signed(client, flow, other).status_code == 429
+    with db.connect() as conn:
+        conn.execute("UPDATE tenants SET usage_month='2001-01' WHERE id=current_tenant()")
+    assert _post_signed(client, flow, other).is_success
+    assert db.usage() == (1, 0)
+    assert client.put(route, headers=auth, json={"managed_did_number": None}).is_success
+    assert db.route()["managed_did_number"] is None
+
+
+def test_byo_strict_signature_and_callback_separation(client, settings, monkeypatch):
+    import secrets
+    from unittest.mock import Mock
+
+    from app.models import TelephonyUpdate
+    from app.routers import teler
+    from app.services.teler_client import update_route
+    from app.services.webhook_security import valid_media_token
+
+    lookup = Mock(side_effect=AssertionError("Unexpected shared lookup"))
+    monkeypatch.setattr(teler, "open_teler_client", lookup)
+    first = _workspace(client, "alpha", "byo_frejun")
+    second = _workspace(client, "bravo", "byo_frejun")
+    keys = [secrets.token_urlsafe() for _ in range(2)]
+    for db, key in zip((first, second), keys, strict=True):
+        update_route(
+            db,
+            settings,
+            TelephonyUpdate(
+                byo_teler_webhook_secret=key, byo_teler_api_key=secrets.token_urlsafe()
+            ),
+        )
+    root = "/api/v1/teler/t/"
+    flow = {"call_id": "cs_byo"}
+    hook = {"id": "byo_evt", "type": "call.answered", "data": flow}
+    for suffix, event in [("/flow", flow), ("/webhooks", hook)]:
+        path = root + "alpha" + suffix
+        for wrong in (keys[1], settings.teler_webhook_secret):
+            assert _post_signed(client, path, event, wrong).status_code == 401
+        assert client.post(path, json=event).status_code == 401
+        result = _post_signed(client, path, event, keys[0])
+        assert result.status_code == 200
+        if suffix == "/flow":
+            token = result.json()["ws_url"].split("?token=")[1]
+            assert valid_media_token(keys[0], token, "cs_byo", first.tenant_id)
+            assert not valid_media_token(keys[1], token, "cs_byo", second.tenant_id)
+    assert first.get_call("cs_byo").status == "answered"
+    assert not second.list_calls() and not second.list_webhook_receipts()
+    assert not client.app.state.database.list_webhook_receipts()
+    assert _post_signed(client, HOOK, hook).status_code == 403
+    assert _post_signed(client, root + "bravo/webhooks", hook, keys[1]).status_code == 403
+    lookup.assert_not_called()
+
+
+def test_last_channel_is_reserved_atomically(client):
+    from app.db import AdmissionError
+
+    db = _workspace(client, "last-slot")
+
+    def take(i):
+        try:
+            db.admit(f"out-{i}", "outbound")
+        except AdmissionError as exc:
+            return exc.status
+        return 200
+
+    with ThreadPoolExecutor(4) as pool:
+        assert sorted(pool.map(take, range(4))) == [200, 429, 429, 429]
+    assert db.usage() == (1, 0)
+
+
+def test_sip_target_sdk_wire_format(settings):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json={"data": {"call_id": "sip_call"}})
+
+    async def exercise():
+        async with AsyncClient(
+            api_key="offline",
+            base_url="https://example.test/api/v1",
+            transport=httpx.MockTransport(respond),
+        ) as sdk:
+            client = TelerClient(sdk, settings)
+            await client.transfer_call(
+                "sip_call", "sip:desk@pbx.example.test", idempotency_key="sip-transfer"
+            )
+
+    asyncio.run(exercise())
+    assert json.loads(calls[0].content)["target"] == {
+        "kind": "sip",
+        "uri": "sip:desk@pbx.example.test",
+    }
+    assert calls[0].headers["Idempotency-Key"] == "sip-transfer"

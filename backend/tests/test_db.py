@@ -334,3 +334,121 @@ def test_delete_preserves_history(seeded_db):
     assert seeded_db.list_appointments("dental-clinic")
     assert seeded_db.list_leads("dental-clinic")
     assert seeded_db.get_active_playbook().slug == "dental-clinic"
+
+
+def test_workspace_migration_preserves_rows_and_links(tmp_path):
+    db = Database(tmp_path / "legacy-linked.db")
+    with db.connect() as conn:
+        conn.executescript("""
+            CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT,
+                password_hash TEXT, role TEXT, is_active INTEGER,
+                created_at TEXT, env_admin INTEGER);
+            INSERT INTO users VALUES(9,'legacy@example.test','unused','admin',1,'then',1);
+            CREATE TABLE user_sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER
+                REFERENCES users(id), created_at TEXT,expires_at TEXT);
+            INSERT INTO user_sessions VALUES('unused',9,'then','later');
+            CREATE TABLE playbooks(id INTEGER PRIMARY KEY AUTOINCREMENT,slug TEXT UNIQUE,
+                name TEXT,industry TEXT,business_name TEXT,greeting TEXT,system_prompt TEXT,
+                avg_ticket_value REAL,is_active INTEGER,created_at TEXT);
+            INSERT INTO playbooks VALUES(7,'clinic','Old clinic','Dental','Legacy','Hello',
+                'Schedule appointments',500,1,'then');
+            CREATE TABLE appointments(id INTEGER PRIMARY KEY, playbook_slug TEXT
+                REFERENCES playbooks(slug), caller_name TEXT,caller_phone TEXT,service_type TEXT,
+                slot_start TEXT,created_at TEXT,updated_at TEXT);
+            INSERT INTO appointments VALUES(31,'clinic','Test','123456','Visit',
+                '2030-01-02T09:00','then','then');
+            CREATE TABLE leads(id INTEGER PRIMARY KEY,
+                playbook_slug TEXT REFERENCES playbooks(slug),
+                name TEXT, phone TEXT, created_at TEXT, updated_at TEXT);
+            INSERT INTO leads VALUES(32,'clinic','Test','123456','then','then');
+            CREATE TABLE calls(id TEXT PRIMARY KEY,playbook_slug TEXT REFERENCES playbooks(slug),
+                direction TEXT,lead_id INTEGER REFERENCES leads(id),started_at TEXT);
+            INSERT INTO calls VALUES('call-old','clinic','inbound',32,'then');
+            CREATE TABLE call_events(id INTEGER PRIMARY KEY,call_id TEXT REFERENCES calls(id),
+                event_type TEXT,created_at TEXT);
+            INSERT INTO call_events VALUES(88,'call-old','answered','then');
+            CREATE TABLE action_tasks(id INTEGER PRIMARY KEY,call_id TEXT REFERENCES calls(id),
+                playbook_slug TEXT REFERENCES playbooks(slug),title TEXT,
+                created_at TEXT,updated_at TEXT);
+            INSERT INTO action_tasks VALUES(44,'call-old','clinic','Follow up','then','then');
+            CREATE TABLE webhook_receipts(event_id TEXT PRIMARY KEY,event_type TEXT,
+                signature_valid INTEGER,received_at TEXT);
+            INSERT INTO webhook_receipts VALUES('evt','answered',1,'then');
+            CREATE TABLE removed_playbooks(slug TEXT PRIMARY KEY);
+            INSERT INTO removed_playbooks VALUES('auto-service');
+            UPDATE sqlite_sequence SET seq=50 WHERE name='playbooks';
+        """)
+    for _ in range(2):
+        seed_defaults(db)
+        with db.connect() as conn:
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+            assert conn.execute("SELECT tenant_id FROM users WHERE id=9").fetchone()[0] == 1
+            assert conn.execute("SELECT user_id FROM user_sessions").fetchone()[0] == 9
+        assert db.get_playbook("clinic").id == 7
+        assert db.get_playbook("dental-clinic").id > 50
+        assert "auto-service" not in [p.slug for p in db.list_playbooks()]
+        assert db.get_call("call-old").lead_id == 32
+        assert db.list_call_events("call-old")[0].id == 88
+        assert db.get_task(44).call_id == "call-old"
+        assert db.list_appointments()[0].id == 31
+        assert db.list_webhook_receipts()[0].event_id == "evt"
+
+
+def test_failed_migration_rolls_back_renames(tmp_path):
+    db = Database(tmp_path / "orphan.db")
+    with db.connect() as conn:
+        conn.execute(
+            "CREATE TABLE call_events(id INTEGER PRIMARY KEY, call_id TEXT,"
+            "event_type TEXT,created_at TEXT)"
+        )
+        conn.execute("INSERT INTO call_events VALUES(1,'missing','answered','then')")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.init_schema()
+    with db.connect() as conn:
+        assert conn.execute("SELECT call_id FROM call_events").fetchone()[0] == "missing"
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='tenants'").fetchone()
+
+
+def test_isolated_calls_tools_and_duplicate_receipts(seeded_db):
+    from app.seed import DEFAULT_PLAYBOOKS
+    from app.services.voice_tools import VoiceTools
+
+    left = seeded_db
+    with left.connect() as conn:
+        conn.execute("""INSERT INTO tenants(slug,business_name,industry,billing_mode,status,
+                     created_at,updated_at) VALUES('other','Other','Dental','managed',
+                     'active','now','now')""")
+    right = left.for_tenant(2)
+    right.insert_playbook_if_missing(DEFAULT_PLAYBOOKS[0], is_active=True)
+    phone = "+12025550101"
+    for db, call_id in [(left, "left"), (right, "right")]:
+        assert db.record_webhook_receipt("same", call_id, signature_valid=True)
+        db.upsert_call(CallRecordUpsert(id=call_id, direction="inbound", from_number=phone))
+        db.record_call_event(call_id, "answered")
+        assert db.list_webhook_receipts()[0].event_type == call_id
+    left.set_active_playbook("auto-service")
+    assert right.get_active_playbook().slug == "dental-clinic"
+    assert right.list_call_events("left") == []
+    with pytest.raises(LookupError):
+        VoiceTools(right, "left")
+    with pytest.raises(LookupError):
+        right.upsert_call(CallRecordUpsert(id="left", direction="outbound", status="completed"))
+    assert left.get_call("left").status == "initiated"
+    with pytest.raises(sqlite3.IntegrityError):
+        right.record_call_event("left", "foreign")
+    slot = "2030-01-02T09:00"
+    args = {"caller_name": "Test", "service_type": "Visit", "slot_start": slot}
+    appointment = VoiceTools(left, "left").execute("book_appointment", args)
+    tools = VoiceTools(right, "right")
+    with pytest.raises(LookupError):
+        tools.execute(
+            "reschedule_appointment",
+            {"appointment_id": appointment["appointment_id"], "slot_start": "2030-01-02T10:00"},
+        )
+    assert slot in tools.execute("check_availability", {"date": "2030-01-02"})["slots"]
+    assert not right.list_tasks()
+    tools.execute("book_appointment", args)
+    assert len(right.list_appointments()) == 1
+    assert [t.call_id for t in right.list_tasks()] == ["right"]
+    assert right.get_roi_summary().total_calls == 1
+    assert right.get_roi_summary().appointments_booked == 1

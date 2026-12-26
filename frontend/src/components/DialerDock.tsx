@@ -14,6 +14,8 @@ import { SignalMeter } from "./VoicePipeline";
 export type DockState = "closed" | "open" | "mini";
 
 interface Props {
+  blocked?: boolean;
+  useRouteDefault?: boolean;
   call: CallRecord | null;
   live: boolean;
   calls: CallRecord[];
@@ -51,7 +53,7 @@ function Duration({ call }: { call: CallRecord }) {
   return <span role="timer" className={mono}>{pad(Math.floor(seconds / 60))}:{pad(seconds % 60)}</span>;
 }
 
-export function DialButton({ call, state, onOpen }: Pick<Props, "call" | "state"> & { onOpen: () => void }) {
+export function DialButton({ call, state, onOpen, disabled }: Pick<Props, "call" | "state"> & { onOpen: () => void; disabled?: boolean }) {
   const slot = useRef<HTMLDivElement>(null);
   const [floating, setFloating] = useState(false);
   useEffect(() => {
@@ -63,7 +65,7 @@ export function DialButton({ call, state, onOpen }: Pick<Props, "call" | "state"
     return () => observer.disconnect();
   }, []);
   return <div ref={slot} className="dial-slot" data-live={!!call}>
-    <button type="button" id="dial-trigger" className="agent-action" data-floating={floating}
+    <button type="button" id="dial-trigger" disabled={disabled} className="agent-action" data-floating={floating}
       aria-expanded={state === "open"} aria-controls={state === "closed" ? undefined : "dialer"}
       onClick={() => {
         onOpen();
@@ -141,12 +143,12 @@ function DialPad({ calls, playbook, sandbox, onDial, busy, setBusy }: Pick<Props
   </form>;
 }
 
-function QuickControls({ call, legs, playbook, onChanged, onBusy }: Pick<Props, "legs" | "playbook" | "onChanged"> & {
+function QuickControls({ call, legs, playbook, onChanged, onBusy, useRouteDefault }: Pick<Props, "legs" | "playbook" | "onChanged" | "useRouteDefault"> & {
   call: CallRecord; onBusy: (value: boolean) => void;
 }) {
   const [message, setMessage] = useState("");
   const [digits, setDigits] = useState("");
-  const [target, setTarget] = useState(playbook?.handoff_number ?? "");
+  const [target, setTarget] = useState(useRouteDefault ? "" : playbook?.handoff_number ?? "");
   const [legId, setLegId] = useState("");
   const [busy, setBusy] = useState("");
   const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null);
@@ -212,7 +214,7 @@ function QuickControls({ call, legs, playbook, onChanged, onBusy }: Pick<Props, 
       });
     }}>
       <input type="tel" className={mono} name="handoff" autoComplete="off" aria-label="Quick transfer number"
-        placeholder="Default…" value={target} onChange={(e) => setTarget(e.target.value)} disabled={disabled} />
+        placeholder="SIP or phone default…" value={target} onChange={(e) => setTarget(e.target.value)} disabled={disabled} />
       <button disabled={disabled}>{busy === "transfer" ? "Forwarding…" : "Forward to Human"}</button>
     </form>
     <div className="quick-legs">
@@ -242,7 +244,7 @@ function QuickControls({ call, legs, playbook, onChanged, onBusy }: Pick<Props, 
   </div>;
 }
 
-export function DialerDock({ call, live, calls, source, playbook, sandbox, onDial, state, onState, legs, onChanged }: Props) {
+export function DialerDock({ blocked, useRouteDefault, call, live, calls, source, playbook, sandbox, onDial, state, onState, legs, onChanged }: Props) {
   const [newCall, setNewCall] = useState(false);
   const [busy, setBusy] = useState(false);
   const mini = state === "mini";
@@ -255,7 +257,7 @@ export function DialerDock({ call, live, calls, source, playbook, sandbox, onDia
     requestAnimationFrame(() => chip.current?.focus({ preventScroll: true }));
   }
   return <>
-    {mini && <button className="dock-chip" ref={chip} onClick={() => {
+    {mini && <button className="dock-chip" data-status={call ? status(call) : "Idle"} aria-controls="dialer" aria-expanded={false} ref={chip} onClick={() => {
       onState("open");
       requestAnimationFrame(() => panel.current?.focus({ preventScroll: true }));
     }}>
@@ -263,20 +265,20 @@ export function DialerDock({ call, live, calls, source, playbook, sandbox, onDia
       {call ? <>{status(call)} · <Duration call={call} /></> : "Open dialer"}
     </button>}
     <section ref={panel} id="dialer" aria-label="Phone dialer" tabIndex={-1} hidden={mini}
-      className="dial-dock" onKeyDown={(e) => { if (e.key === "Escape") minimize(); }}>
+      className="dial-dock" data-status={dialing ? "Idle" : status(call)} onKeyDown={(e) => { if (e.key === "Escape") minimize(); }}>
       <header>
         <h2 aria-live="polite">{dialing ? "New Call" : inbound ? "Incoming call" : "Outbound call"}</h2>
-        {call && <button disabled={busy} onClick={() => setNewCall(!newCall)}>
+        {call && <button disabled={busy || blocked} onClick={() => setNewCall(!newCall)}>
           {newCall ? "Back to call" : "New Call"}
         </button>}
         <button aria-label="Minimize dialer" onClick={minimize}><Minus size={18} aria-hidden="true" /></button>
         <button aria-label="Close dialer" title="Close without hanging up" onClick={() => onState("closed")}><X size={18} aria-hidden="true" /></button>
       </header>
-      <div className="dock-body">
+      <div className="dock-body" key={dialing ? "keypad" : "call"}>
         {call && !newCall ? <>
           <div className="call-summary">
             <div>
-              <span role="status" className="line-status" data-status={status(call)}>
+              <span role="status" className="line-status" key={status(call)} data-status={status(call)}>
                 {inbound ? <PhoneIncoming size={14} aria-hidden="true" /> : <PhoneOutgoing size={14} aria-hidden="true" />}
                 {status(call)}
               </span>
@@ -286,8 +288,8 @@ export function DialerDock({ call, live, calls, source, playbook, sandbox, onDia
             <p className="dock-context">{playbook?.name || call.playbook_slug}</p>
             {live && <SignalMeter prefix="Dialer " source={source} callId={call.id} />}
           </div>
-          {live && <QuickControls call={call} playbook={playbook} legs={legs} onChanged={onChanged} onBusy={setBusy} />}
-        </> : <DialPad calls={calls} playbook={playbook} sandbox={sandbox} onDial={onDial} busy={busy} setBusy={setBusy} />}
+          {live && <QuickControls call={call} playbook={playbook} useRouteDefault={useRouteDefault} legs={legs} onChanged={onChanged} onBusy={setBusy} />}
+        </> : blocked ? <p>Outbound calling is paused.</p> : <DialPad calls={calls} playbook={playbook} sandbox={sandbox} onDial={onDial} busy={busy} setBusy={setBusy} />}
       </div>
     </section>
   </>;

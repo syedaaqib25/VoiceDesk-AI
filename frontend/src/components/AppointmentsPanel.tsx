@@ -76,26 +76,26 @@ export function AppointmentsPanel({
   }
 
   return (
-    <div className={appointments.length ? "grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-6 items-start" : "open-schedule"}>
+    <div className={appointments.length ? "schedule-layout" : "open-schedule"}>
       <div className="border border-[var(--border-subtle)] bg-[var(--surface-panel)] rounded-lg overflow-hidden">
         <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <h2 className="text-base font-medium text-[var(--text-primary)]">
-            Scheduled Appointments ({appointments.length})
+            Scheduled Appointments <span className="row-count">{appointments.length}</span>
           </h2>
         </div>
         {appointments.length === 0 ? (
           <div className="p-6 text-sm text-[var(--text-secondary)]">
             <strong className="empty-title">The schedule is open</strong>
-            Pick an available slot in the booking form. Appointments booked by the voice agent also appear here.
+            Book an open slot below. Appointments made by the voice agent appear here too.
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="ledger-table appointments-table" aria-label="Scheduled appointments">
               <thead>
                 <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
                   <th className="py-2.5 px-4 font-normal">Caller</th>
                   <th className="py-2.5 px-4 font-normal">Service</th>
-                  <th className="py-2.5 px-4 font-normal">Slot</th>
+                  <th className="py-2.5 px-4 font-normal text-right">Slot</th>
                   <th className="py-2.5 px-4 font-normal">Status</th>
                   <th className="py-2.5 px-4 font-normal text-right">Actions</th>
                 </tr>
@@ -113,12 +113,12 @@ export function AppointmentsPanel({
                     </td>
                     <td className="py-3 px-4 text-[var(--text-secondary)]">{appt.service_type}</td>
                     <td className="py-3 px-4 font-mono text-[var(--text-primary)] num">
-                      {appt.slot_start}
+                      <time dateTime={appt.slot_start}>{appt.slot_start.replace("T", " ")}</time>
                     </td>
                     <td className="py-3 px-4 font-mono text-[var(--text-secondary)]">
-                      {appt.status}
+                      <span className="call-state" data-status={appt.status}>{appt.status}</span>
                     </td>
-                    <td className="py-3 px-4 text-right space-x-2">
+                    <td className="text-right">
                       {appt.status !== "cancelled" && slots[0] && (
                         <button
                           type="button"

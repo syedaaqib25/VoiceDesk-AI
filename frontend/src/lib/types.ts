@@ -1,10 +1,71 @@
-export interface UserProfile {
+export type Role = "owner" | "admin" | "agent";
+
+export interface Tenant {
+  id: number;
+  slug: string;
+  business_name: string;
+  industry: string;
+  billing_mode: "managed" | "byo_frejun";
+  plan_tier: string;
+  status: "active" | "pending_setup" | "suspended";
+  requested_channels: number;
+  max_concurrent_calls: number;
+  monthly_minute_cap: number;
+  minutes_used_this_month: number;
+  managed_did_number: string | null;
+  terms_accepted_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminTenant extends Tenant { notes: string }
+export type TenantPatch = Partial<Pick<AdminTenant, "managed_did_number" | "status" |
+  "max_concurrent_calls" | "monthly_minute_cap" | "notes">>;
+
+export interface TeamMember {
   id: number;
   email: string;
-  role: string;
+  full_name: string;
+  role: Role;
+  tenant_id: number;
   is_active: boolean;
   created_at: string;
 }
+
+export interface UserProfile extends TeamMember {
+  is_superadmin: boolean;
+  tenant: Tenant;
+}
+
+type NewUser = Pick<TeamMember, "email" | "full_name"> & { password: string };
+export type TeamPatch = Partial<Pick<TeamMember, "role" | "is_active"> & { password: string }>;
+export type PasswordChange = { current_password: string; new_password: string };
+export type Invite = NewUser & { role: Exclude<Role, "owner"> };
+export type Signup = NewUser & Pick<Tenant, "business_name" | "industry" | "billing_mode" |
+  "requested_channels"> & { byo_terms_accepted: boolean };
+
+export type Credential = "byo_teler_api_key" | "byo_teler_webhook_secret" | "byo_gemini_api_key" |
+  "sip_password" | "sip_trunk_pin";
+
+interface RouteFields {
+  teler_mode: "voice_app" | "sip_trunk";
+  byo_teler_from_number: string;
+  sip_domain: string;
+  sip_uri: string;
+  sip_transport: "tls" | "tcp" | "udp";
+  sip_auth_mode: "ip_acl" | "credentials";
+  sip_username: string;
+  sip_handoff_uri: string;
+}
+
+export type RouteUpdate = Partial<RouteFields & Record<Credential, string>>;
+export type Telephony = Tenant & RouteFields & {
+  active_channels: number;
+  environment: string;
+  vault_key_configured: boolean;
+  flow_url: string;
+  webhooks_url: string;
+} & Record<`${Credential}_configured`, boolean> & Record<`${Credential}_hint`, string>;
 
 export interface PlaybookGenerateRequest {
   prompt: string;
@@ -71,6 +132,7 @@ export interface PlaybookCreate {
 }
 
 export interface RuntimeStatus {
+  vault_key_configured: boolean;
   environment: string;
   public_base_url: string;
   flow_url: string;

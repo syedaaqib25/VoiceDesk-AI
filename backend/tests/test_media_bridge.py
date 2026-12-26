@@ -867,3 +867,145 @@ def test_disconnect_during_tool_commit_keeps_only_unmatched_promises(tmp_path):
         ("follow_up", "transcript_intent"),
         ("inform", "ai_tool"),
     ]
+
+
+@pytest.mark.parametrize("mode", ["byo_frejun", "managed"])
+def test_scoped_media_whisper_telemetry_and_usage(tmp_path, monkeypatch, mode):
+    import secrets
+
+    from app.models import TelephonyUpdate
+    from app.seed import DEFAULT_PLAYBOOKS
+    from app.services.teler_client import update_route
+    from app.services.webhook_security import issue_media_token
+
+    settings = Settings(
+        _env_file=None,
+        database_path=tmp_path / "scoped.db",
+        ops_api_token=secrets.token_urlsafe(),
+        teler_api_key=secrets.token_urlsafe(),
+        gemini_api_key=secrets.token_urlsafe(),
+        teler_webhook_secret=secrets.token_urlsafe(),
+    )
+    app = create_app(settings)
+    number = "+12025550142"
+    remote = SimpleNamespace(
+        id=START["call_id"], direction="inbound", from_number="+12025550101", to_number=number
+    )
+    lookup = AsyncMock(return_value=remote)
+    sdk = SimpleNamespace(voice=SimpleNamespace(calls=SimpleNamespace(retrieve=lookup)))
+    expected = settings
+    if mode == "byo_frejun":
+        expected = settings.model_copy(
+            update={
+                key: secrets.token_urlsafe()
+                for key in ("gemini_api_key", "teler_api_key", "teler_webhook_secret")
+            }
+        )
+
+    @asynccontextmanager
+    async def fake_teler(config):
+        assert config.teler_api_key == expected.teler_api_key
+        assert config.teler_from_number == number
+        yield SimpleNamespace(sdk=sdk)
+
+    async def receive_turn():
+        yield VoiceEvent("interrupted")
+        await asyncio.Event().wait()
+
+    session = SimpleNamespace(
+        receive_turn=receive_turn, send_text=AsyncMock(), send_audio=AsyncMock()
+    )
+
+    @asynccontextmanager
+    async def fake_voice(config, prompt, **kwargs):
+        assert config.gemini_api_key == expected.gemini_api_key
+        yield session
+
+    monkeypatch.setattr(media_bridge, "open_teler_client", fake_teler)
+    monkeypatch.setattr(media_bridge, "open_voice", fake_voice)
+    with TestClient(app) as client:
+        root = app.state.database
+        with root.connect() as conn:
+            tenant_id = conn.execute(
+                """INSERT INTO tenants(slug,business_name,industry,
+                billing_mode,status,managed_did_number,terms_accepted_at,created_at,updated_at)
+                VALUES('voice','Voice','Dental',?,'active',?,'now','now','now')""",
+                (mode, number if mode == "managed" else None),
+            ).lastrowid
+        db = root.for_tenant(tenant_id)
+        db.insert_playbook_if_missing(DEFAULT_PLAYBOOKS[0], is_active=True)
+        if mode == "byo_frejun":
+            update_route(
+                db,
+                settings,
+                TelephonyUpdate(
+                    byo_teler_api_key=expected.teler_api_key,
+                    byo_teler_from_number=number,
+                    byo_gemini_api_key=expected.gemini_api_key,
+                    byo_teler_webhook_secret=expected.teler_webhook_secret,
+                ),
+            )
+
+        def url(call_id):
+            token = issue_media_token(expected.teler_webhook_secret, call_id, tenant_id)
+            return "/ws/media?token=" + token
+
+        def rejected(path, start):
+            with client.websocket_connect(path) as ws:
+                ws.send_json(start)
+                assert ws.receive()["code"] == 1008
+
+        path = url(START["call_id"])
+        rejected(path, dict(START, call_id="other"))
+        with db.connect() as conn:
+            conn.execute("""UPDATE tenants SET monthly_minute_cap=2,minutes_used_this_month=2
+                        WHERE id=current_tenant()""")
+        rejected(path, START)
+        lookup.assert_not_awaited()
+        with db.connect() as conn:
+            conn.execute("UPDATE tenants SET minutes_used_this_month=0 WHERE id=current_tenant()")
+        hub = get_event_hub(app)
+        default = hub.subscribe()
+        scoped = hub.subscribe(tenant_id)
+        other = client.portal.call(default.__aenter__)
+        events = client.portal.call(scoped.__aenter__)
+        try:
+            with client.websocket_connect(path) as ws:
+                ws.send_json(START)
+                assert ws.receive_json() == {"type": "clear"}
+                assert app.state.live_sessions == {(tenant_id, remote.id): session}
+                assert db.usage() == (1, 0)
+                rejected(path, START)
+                rejected(url("second"), dict(START, call_id="second"))
+                lookup.assert_awaited_once()
+                headers = {"X-Ops-Token": settings.ops_api_token, "X-Tenant-Slug": "voice"}
+                whisper = "/api/v1/ops/calls/" + remote.id + "/whisper"
+                assert client.post(
+                    whisper, headers=headers, json={"message": "Slow down"}
+                ).is_success
+                assert any(
+                    "Slow down" in args.args[0] for args in session.send_text.await_args_list
+                )
+                ws.send_json(
+                    {"type": "audio", "data": {"audio_b64": base64.b64encode(IN).decode()}}
+                )
+                ws.send_json({"type": "stop"})
+                assert ws.receive()["code"] == 1000
+            assert not app.state.live_sessions
+            assert other.empty() and root.list_calls() == []
+            kinds = {events.get_nowait()["type"] for _ in range(events.qsize())}
+            assert {
+                "stream.started",
+                "operator.whisper",
+                "stream.telemetry",
+                "stream.closed",
+            } <= kinds
+            assert db.usage() == (0, 1)
+            assert db.get_call(remote.id).status == "completed"
+            db.close_media(remote.id, 61)
+            db.close_media(remote.id, 61)
+            assert db.usage() == (0, 2)
+            assert root.usage() == (0, 0)
+        finally:
+            client.portal.call(scoped.__aexit__, None, None, None)
+            client.portal.call(default.__aexit__, None, None, None)

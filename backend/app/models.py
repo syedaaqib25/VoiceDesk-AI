@@ -3,13 +3,18 @@
 from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
+    AliasChoices,
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     HttpUrl,
     SecretStr,
+    StrictBool,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 
 
@@ -18,12 +23,162 @@ class LoginRequest(BaseModel):
     password: SecretStr
 
 
-class UserProfile(BaseModel):
+BillingMode = Literal["managed", "byo_frejun"]
+WorkspaceStatus = Literal["pending_setup", "active", "suspended"]
+TeamRole = Literal["owner", "admin", "agent"]
+PersonName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+Email = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, to_lower=True, max_length=320, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+    ),
+]
+
+
+def _validate_new_password(value: SecretStr) -> SecretStr:
+    if sum(not char.isspace() for char in value.get_secret_value()) < 8:
+        raise ValueError("Use at least 8 non-whitespace characters.")
+    return value
+
+
+NewPassword = Annotated[
+    SecretStr, Field(min_length=8, max_length=256), AfterValidator(_validate_new_password)
+]
+
+
+class PasswordChangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: SecretStr
+    new_password: NewPassword
+
+
+class NewUser(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: Email
+    full_name: PersonName
+    password: SecretStr = Field(min_length=8, max_length=256)
+
+    @field_validator("password")
+    @classmethod
+    def password_required(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("Password cannot be blank.")
+        return value
+
+
+class SignupRequest(NewUser):
+    business_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)
+    ]
+    industry: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=80)]
+    billing_mode: BillingMode
+    requested_channels: int = Field(strict=True, ge=1, le=50)
+    byo_terms_accepted: StrictBool = False
+
+    @model_validator(mode="after")
+    def require_terms(self):
+        if self.billing_mode == "byo_frejun" and not self.byo_terms_accepted:
+            raise ValueError("Accept the BYO FreJun terms to continue.")
+        return self
+
+
+class TenantOut(BaseModel):
+    id: int
+    slug: str
+    business_name: str
+    industry: str
+    billing_mode: BillingMode
+    plan_tier: str
+    status: WorkspaceStatus
+    requested_channels: int
+    max_concurrent_calls: int
+    monthly_minute_cap: int
+    minutes_used_this_month: int
+    terms_accepted_at: str | None
+    created_at: str
+    updated_at: str
+
+    managed_did_number: str | None
+
+
+SipUri = Annotated[
+    str,
+    StringConstraints(
+        max_length=256,
+        pattern=(
+            r"^(?:sips?:(?:[a-zA-Z0-9_.+~-]+@)?[a-zA-Z0-9.-]+"
+            r"(?::[0-9]{1,5})?(?:;transport=(?:tls|tcp|udp))?)?$"
+        ),
+    ),
+]
+
+
+class TelephonyUpdate(BaseModel):
+    """Partial updates. Send an empty string to remove a stored credential."""
+
+    model_config = ConfigDict(extra="forbid")
+    requested_channels: int | None = Field(None, strict=True, ge=1, le=50)
+    billing_mode: BillingMode | None = None
+    teler_mode: Literal["voice_app", "sip_trunk"] | None = None
+    byo_teler_from_number: str | None = Field(
+        None,
+        pattern=r"^(?:\+[1-9][0-9]{5,14})?$",
+        validation_alias=AliasChoices(
+            "byo_teler_from_number", "byo_from_number", "teler_from_number"
+        ),
+    )
+    byo_teler_api_key: SecretStr | None = Field(None, max_length=4096)
+    byo_teler_webhook_secret: SecretStr | None = Field(None, max_length=4096)
+    byo_gemini_api_key: SecretStr | None = Field(None, max_length=4096)
+    sip_domain: str | None = Field(None, max_length=253, pattern=r"^[a-zA-Z0-9.-]*$")
+    sip_uri: SipUri | None = None
+    sip_transport: Literal["tls", "tcp", "udp"] | None = None
+    sip_auth_mode: Literal["ip_acl", "credentials"] | None = None
+    sip_username: str | None = Field(None, max_length=128)
+    sip_password: SecretStr | None = Field(None, max_length=512)
+    sip_trunk_pin: SecretStr | None = Field(None, max_length=64)
+    sip_handoff_uri: SipUri | None = None
+
+
+class AdminTenantOut(TenantOut):
+    notes: str
+
+
+class TenantPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    status: WorkspaceStatus | None = None
+    plan_tier: str | None = Field(None, min_length=1, max_length=60)
+    max_concurrent_calls: int | None = Field(None, strict=True, ge=0, le=1000000)
+    monthly_minute_cap: int | None = Field(None, strict=True, ge=0, le=2**31 - 1)
+    managed_did_number: str | None = Field(None, pattern=r"^\+[1-9]\d{5,14}$")
+    notes: str | None = Field(None, max_length=4000)
+
+
+class TeamCreate(NewUser):
+    role: TeamRole = "agent"
+
+
+class TeamPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    full_name: PersonName | None = None
+    role: TeamRole | None = None
+    is_active: StrictBool | None = None
+    password: NewPassword | None = None
+
+
+class TeamMember(BaseModel):
     id: int
     email: str
-    role: str
+    full_name: str
+    role: TeamRole
     is_active: bool
     created_at: str
+    tenant_id: int
+
+
+class UserProfile(TeamMember):
+    is_superadmin: bool
+    tenant: TenantOut
 
 
 AppointmentStatus = Literal["booked", "rescheduled", "cancelled", "completed"]
@@ -308,6 +463,7 @@ class RuntimeStatusOut(BaseModel):
     """Non-secret runtime readiness and integration URLs for deployment verification."""
 
     environment: str
+    vault_key_configured: bool
     public_base_url: str
     flow_url: str
     webhooks_url: str

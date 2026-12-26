@@ -25,7 +25,8 @@ interface CallInspectorRailProps {
   detail: CallDetail | null;
   activePlaybook: Playbook | null;
   onActionComplete: () => Promise<void>;
-  onOpenPlaybookTab: () => void;
+  useRouteDefault?: boolean;
+  onOpenPlaybookTab?: () => void;
 }
 
 function formatPayload(payloadJson: string): string {
@@ -49,7 +50,7 @@ export function CallInspectorRail({
   detail,
   activePlaybook,
   onActionComplete,
-  onOpenPlaybookTab,
+  onOpenPlaybookTab, useRouteDefault,
 }: CallInspectorRailProps) {
   const [targetNumber, setTargetNumber] = useState("");
   const [dtmfDigits, setDtmfDigits] = useState("");
@@ -59,8 +60,8 @@ export function CallInspectorRail({
   const [recordingUrl, setRecordingUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    setTargetNumber(activePlaybook?.handoff_number ?? "");
-  }, [activePlaybook?.slug, activePlaybook?.handoff_number]);
+    setTargetNumber(useRouteDefault ? "" : activePlaybook?.handoff_number ?? "");
+  }, [useRouteDefault, activePlaybook?.slug, activePlaybook?.handoff_number]);
 
   useEffect(() => {
     setRecordingUrl(detail?.call.recording_url || null);
@@ -89,8 +90,8 @@ export function CallInspectorRail({
   const live = call && !call.ended_at && ["initiated", "ringing", "in_progress", "answered"].includes(call.status);
 
   return (
-    <aside aria-label="Call monitor" className="inspector flex flex-col gap-5">
-      <div className="border border-[var(--border-subtle)] bg-[var(--surface-panel)] rounded-lg p-4 flex flex-col gap-4">
+    <aside aria-label="Call monitor" className="inspector">
+      <div className="monitor-panel ops-panel">
         <div className="flex items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
           <div>
             <h2 className="text-base font-medium text-[var(--text-primary)]">
@@ -101,8 +102,8 @@ export function CallInspectorRail({
             )}
           </div>
           {call ? (
-            <span className="px-2 py-0.5 text-xs rounded bg-[var(--surface-elevated)] text-[var(--text-primary)] font-mono">
-              {call.status}
+            <span className="call-state" data-status={call.status}>
+              {call.status.replaceAll("_", " ")}
             </span>
           ) : (
             <Radio className="w-4 h-4 text-[var(--text-muted)]" aria-hidden="true" />
@@ -114,9 +115,9 @@ export function CallInspectorRail({
             : <>Auto-following live calls {call && <button type="button" onClick={onPin}>Pin call</button>}</>}
         </div>
         {!call ? (
-          <div className="border border-dashed border-[var(--border-strong)] rounded-md p-4 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+          <div className="monitor-idle">
             <strong className="empty-title">Waiting for a session</strong>
-            Select a call to follow both speakers, inspect tool results, and control the handoff.
+            Choose a session to review the transcript and tool activity. Live calls also show transfer and coaching controls.
           </div>
         ) : (
           <>
@@ -167,7 +168,7 @@ export function CallInspectorRail({
                   type="tel"
                   value={targetNumber}
                   onChange={(e) => setTargetNumber(e.target.value)}
-                  placeholder="Uses playbook or .env default"
+                  placeholder="Default route (SIP or phone)"
                   className="flex-1 h-9 px-2.5 text-[13px] font-mono bg-[var(--surface-panel)] border border-[var(--border-strong)] rounded text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
                 />
                 <button
@@ -293,21 +294,21 @@ export function CallInspectorRail({
       </div>
 
       {/* Active AI Voice & Human Escalation Profile */}
-      <div className="border border-[var(--border-subtle)] bg-[var(--surface-panel)] rounded-lg p-4 flex flex-col gap-3">
+      <div className="routing-panel ops-panel">
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5">
           <h3 className="text-base font-medium text-[var(--text-primary)]">
             Active Voice &amp; Routing
           </h3>
-          <button
+          {onOpenPlaybookTab && <button
             type="button"
             onClick={onOpenPlaybookTab}
             className="text-[13px] text-[var(--text-primary)] underline underline-offset-4 hover:text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] rounded"
           >
             Customize
-          </button>
+          </button>}
         </div>
         <div className="voice-profile"><div><small>Speech profile</small><strong>{activePlaybook?.voice_name ?? "Unassigned"}</strong></div><Waveform/></div>
-        {activePlaybook && voices.length > 0 && <div className="voice-presets" role="group" aria-label="Quick voice presets">
+        {onOpenPlaybookTab && activePlaybook && voices.length > 0 && <div className="voice-presets" role="group" aria-label="Quick voice presets">
           {voices.map(({voice_name, tone}) => <button key={voice_name} type="button" title={tone}
             disabled={busyAction !== null} aria-pressed={activePlaybook.voice_name === voice_name}
             onClick={() => void runAction("preset", async () => {
@@ -316,7 +317,7 @@ export function CallInspectorRail({
             })}>{voice_name}</button>)}
         </div>}
         {busyAction === "preset" && <p role="status">Saving voice…</p>}
-        {activePlaybook && <div className="quick-language">
+        {onOpenPlaybookTab && activePlaybook && <div className="quick-language">
           <label htmlFor="quick-language">Language for new calls</label>
           <select id="quick-language" name="language_code" aria-label="Quick language for new calls"
             value={activePlaybook.language_code} disabled={busyAction !== null}
@@ -337,12 +338,12 @@ export function CallInspectorRail({
             {feedback.text}
           </p>
         )}
-        <div className="text-[13px] space-y-2">
+        <div className="routing-summary text-[13px]">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[var(--text-secondary)]">Human forward</span>
             <span className="font-mono text-[var(--text-primary)] num">
               {activePlaybook?.allow_human_handoff
-                ? activePlaybook.handoff_number.trim() || ".env default"
+                ? activePlaybook.handoff_number.trim() || "Default number"
                 : "Disabled"}
             </span>
           </div>

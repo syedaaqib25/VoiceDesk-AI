@@ -16,10 +16,11 @@ interface Props {
   slug: string;
   revision: number;
   onInspect: (id: string) => void;
+  blocked?: boolean;
   onDial: (call: CallRecord) => void;
 }
 
-export function ActionTasksPanel({ slug, revision, onInspect, onDial }: Props) {
+export function ActionTasksPanel({ slug, revision, onInspect, onDial, blocked }: Props) {
   const [tasks, setTasks] = useState<ActionTask[] | null>(null);
   const [failure, setFailure] = useState("");
   const [adding, setAdding] = useState(false);
@@ -117,9 +118,9 @@ export function ActionTasksPanel({ slug, revision, onInspect, onDial }: Props) {
       {!failure && !tasks && <p className="note-empty" role="status">Loading notes…</p>}
       {!failure && tasks?.length === 0 && <p className="note-empty">
         <strong className="empty-title">No tasks yet</strong>
-        Bookings and promises from calls appear here. Add a note to track a follow-up.
+        Add a note or wait for the agent to flag a booking or follow-up.
       </p>}
-      {!!tasks?.length && <ul className="task-list">
+      {!!tasks?.length && <ul className="task-list" aria-label="Call tasks">
         {tasks.map((task) => {
           const done = task.status === "done";
           const id = task.id;
@@ -137,11 +138,11 @@ export function ActionTasksPanel({ slug, revision, onInspect, onDial }: Props) {
               </div>
               <h3>{task.title}</h3>
               {task.detail && <p className="note-detail">{task.detail}</p>}
-              <div className="note-people">
+              {(task.caller_name || task.caller_phone || task.target_person) && <div className="note-people">
                 {task.caller_name && <span>{task.caller_name}</span>}
                 {task.caller_phone && <span className="font-mono tabular-nums">{task.caller_phone}</span>}
                 {task.target_person && <span>For <strong>{task.target_person}</strong></span>}
-              </div>
+              </div>}
               <div className="note-actions">
                 <button className="desk-btn" disabled={!!busy} onClick={() => void run("status"+id, async () => {
                   await updateTask(id, { status: done ? "pending" : "done" });
@@ -151,7 +152,7 @@ export function ActionTasksPanel({ slug, revision, onInspect, onDial }: Props) {
                   {busy === "status"+id ? "Updating…" : done ? "Reopen" : "Mark Done"}
                 </button>
                 {task.caller_phone.trim() && (
-                  <button className="desk-btn dial-now" disabled={!!busy}
+                  <button className="desk-btn dial-now" disabled={blocked || !!busy}
                     onClick={() => void run("dial"+id, async () => {
                       const call = await startOutboundCall({ to_number: task.caller_phone, playbook_slug: slug });
                       onDial(call);
@@ -162,8 +163,8 @@ export function ActionTasksPanel({ slug, revision, onInspect, onDial }: Props) {
                   </button>
                 )}
                 {task.call_id && <button className="note-jump font-mono tabular-nums"
-                  aria-label={`Jump to call ${task.call_id}`} onClick={() => onInspect(task.call_id!)}>
-                  {task.call_id}<ArrowUpRight size={14} aria-hidden="true" />
+                  title={task.call_id} aria-label={`Jump to call ${task.call_id}`} onClick={() => onInspect(task.call_id!)}>
+                  <span>{task.call_id}</span><ArrowUpRight size={14} aria-hidden="true" />
                 </button>}
                 <button className="desk-btn note-delete" disabled={!!busy}
                   aria-label={`Delete note: ${task.title}`} onClick={() => setConfirm(id)}>

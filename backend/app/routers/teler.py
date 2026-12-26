@@ -1,10 +1,7 @@
 """FreJun Teler webhook, CallFlow, and bidirectional media WebSocket routes."""
 
-import hmac
 import json
-import logging
 import re
-import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -16,10 +13,10 @@ from app.db import Database, utc_now_iso
 from app.models import CallRecordUpsert
 from app.services.event_hub import EventHub, get_event_hub
 from app.services.media_bridge import bridge
-from app.services.teler_client import open_teler_client
-from app.services.webhook_security import issue_media_token, valid_signature
+from app.services.secrets_vault import VaultError
+from app.services.teler_client import open_teler_client, resolve_settings
+from app.services.webhook_security import issue_media_token, media_tenant, valid_signature
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 
 CALL_EVENT_STATUS = {
@@ -46,7 +43,7 @@ def _apply_webhook_event(
     recording_url = str(data.get("url") or data.get("recording_url") or "")
 
     if isinstance(call_id, str) and call_id.strip():
-        raw_dir = str(data.get("direction") or "inbound").lower()
+        raw_dir = str(data.get("direction") or event.get("direction") or "inbound").lower()
         direction = "outbound" if raw_dir == "outbound" else "inbound"
         if event_type in CALL_EVENT_STATUS:
             status = CALL_EVENT_STATUS[event_type]
@@ -54,19 +51,24 @@ def _apply_webhook_event(
             try:
                 status = db.get_call(call_id).status
             except LookupError:
-                status = "in_progress"
+                status = "completed" if event_type == "recording.completed" else "in_progress"
         ended_at = (
             str(data.get("ended_at") or event.get("occurred_at") or utc_now_iso())
             if event_type in {"call.completed", "call.failed", "call.busy", "call.no_answer"}
             else None
         )
-        duration = int(data.get("duration_seconds") or data.get("duration") or 0)
+        duration = int(
+            data.get("duration_seconds")
+            or data.get("duration")
+            or event.get("duration_seconds")
+            or 0
+        )
         call_row = db.upsert_call(
             CallRecordUpsert(
                 id=call_id,
                 direction=direction,
-                from_number=str(data.get("from_number") or data.get("from") or ""),
-                to_number=str(data.get("to_number") or data.get("to") or ""),
+                from_number=_number(event, "from"),
+                to_number=_number(event, "to"),
                 status=status,
                 recording_url=recording_url,
                 ended_at=ended_at,
@@ -105,7 +107,8 @@ def _apply_webhook_event(
                                 "playbook_slug": lead.playbook_slug,
                                 "auto_missed": True,
                             },
-                        }
+                        },
+                        tenant_id=db.tenant_id,
                     )
 
     hub.publish(
@@ -113,28 +116,38 @@ def _apply_webhook_event(
             "id": event_id,
             "call_id": call_id if isinstance(call_id, str) else None,
             "type": f"webhook.{event_type}",
-            "data": data,
-        }
+            "data": {"event_id": event_id},
+        },
+        tenant_id=db.tenant_id,
     )
 
 
-async def _signed_body(request: Request) -> bytes:
-    body = await request.body()
-    if not valid_signature(
-        request.app.state.settings.teler_webhook_secret,
+def _number(event: dict, side: str) -> str:
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    return str(
+        data.get(side + "_number")
+        or event.get(side + "_number")
+        or data.get(side)
+        or event.get(side)
+        or ""
+    ).strip()
+
+
+def _managed(db: Database, event: dict, call_id: str | None) -> Database:
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    numbers = [_number(event, "to"), _number(event, "from")]
+    if (data.get("direction") or event.get("direction")) == "outbound":
+        numbers.reverse()
+    return db.managed_route(numbers, call_id)
+
+
+def _signed(request: Request, secret: str, body: bytes) -> bool:
+    return valid_signature(
+        secret,
         request.headers.get("X-Teler-Timestamp", ""),
         request.headers.get("X-Teler-Signature", ""),
         body,
-    ):
-        raise HTTPException(401, "Invalid signature or timestamp")
-    return body
-
-
-def _parse_flow_json(body: bytes) -> Any:
-    try:
-        return json.loads(body)
-    except (ValueError, RecursionError) as exc:
-        raise HTTPException(400, "Invalid flow JSON") from exc
+    )
 
 
 def _extract_flow_call_id(flow: Any) -> str | None:
@@ -153,91 +166,86 @@ def _extract_flow_call_id(flow: Any) -> str | None:
     return None
 
 
-async def _verify_live_flow_call(settings, call_id: str) -> None:
+async def _verify_live_flow_call(settings, call_id: str) -> dict:
     """Authenticate an unsigned /flow callback by verifying an active call in FreJun."""
     if not settings.teler_api_key.strip():
         raise HTTPException(401, "Invalid signature or timestamp")
     try:
         async with open_teler_client(settings) as teler:
             remote = await teler.sdk.voice.calls.retrieve(call_id)
-    except Exception as exc:
-        logger.warning("Flow lookup failed for call_id=%s: %s", call_id, type(exc).__name__)
-        raise HTTPException(401, "Unverified flow call") from exc
+    except Exception:
+        raise HTTPException(401, "Unverified flow call") from None
     if getattr(remote, "id", None) != call_id or getattr(remote, "ended_at", None):
         raise HTTPException(401, "Inactive flow call")
 
-
-def _flow_sig_diagnostics(secret: str, headers, body: bytes, flow: Any) -> dict[str, Any]:
-    ts = headers.get("X-Teler-Timestamp", "")
-    sig = headers.get("X-Teler-Signature", "")
-    clean_sig = sig.split("=", 1)[-1].strip() if "=" in sig else sig.strip()
-    body_only = hmac.digest(secret.encode(), body, "sha256").hex() if secret else ""
-    ts_dot_body = (
-        hmac.digest(secret.encode(), ts.encode("utf-8") + b"." + body, "sha256").hex()
-        if secret and ts
-        else ""
-    )
-    compact_body = (
-        json.dumps(flow, separators=(",", ":")).encode("utf-8")
-        if isinstance(flow, dict)
-        else b""
-    )
-    ts_dot_compact = (
-        hmac.digest(secret.encode(), ts.encode("utf-8") + b"." + compact_body, "sha256").hex()
-        if secret and ts and compact_body
-        else ""
-    )
-    sig_kind = (
-        f"prefixed:{sig.split('=', 1)[0]}"
-        if "=" in sig
-        else ("hex64" if re.fullmatch(r"[0-9a-fA-F]{64}", sig) else f"len:{len(sig)}")
-    )
-    return {
-        "ts_len": len(ts),
-        "ts_isdigit": ts.isdigit(),
-        "ts_delta_s": (int(time.time()) - int(ts)) if ts.isdigit() and len(ts) <= 12 else None,
-        "sig_kind": sig_kind,
-        "body_len": len(body),
-        "body_keys": sorted(flow.keys()) if isinstance(flow, dict) else [],
-        "match_body_only": bool(body_only and hmac.compare_digest(clean_sig.lower(), body_only)),
-        "match_ts_dot_body": bool(
-            ts_dot_body and hmac.compare_digest(clean_sig.lower(), ts_dot_body)
-        ),
-        "match_ts_dot_compact": bool(
-            ts_dot_compact and hmac.compare_digest(clean_sig.lower(), ts_dot_compact)
-        ),
-    }
+    return {key: getattr(remote, key, None) for key in ("direction", "from_number", "to_number")}
 
 
+async def _callback(request: Request, *, flow: bool):
+    root = request.app.state.database
+    base = request.app.state.settings
+    slug = request.path_params.get("tenant_slug")
+    body = await request.body()
+    if slug:
+        try:
+            db = await run_in_threadpool(root.tenant_by_slug, slug)
+        except LookupError:
+            raise HTTPException(404, "Unknown route.") from None
+        if (await run_in_threadpool(db.route))["billing_mode"] != "byo_frejun":
+            raise HTTPException(403, "Not a BYO callback.")
+        settings = await run_in_threadpool(resolve_settings, db, base)
+        if not _signed(request, settings.teler_webhook_secret, body):
+            raise HTTPException(401, "Invalid signature or timestamp")
+    signed = bool(slug) or _signed(request, base.teler_webhook_secret, body)
+    legacy_open = flow and not slug and not base.is_production() and not base.teler_webhook_secret
+    if not signed and not flow:
+        raise HTTPException(401, "Invalid signature or timestamp")
+    try:
+        event = json.loads(body) if body else {}
+    except (ValueError, RecursionError):
+        raise HTTPException(400 if signed else 401, "Invalid callback.") from None
+    if not isinstance(event, dict):
+        raise HTTPException(400 if signed else 401, "Invalid callback.")
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    call_id = _extract_flow_call_id(event) if flow else event.get("call_id") or data.get("call_id")
+    if call_id is not None and (
+        not isinstance(call_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{2,128}", call_id)
+    ):
+        raise HTTPException(400, "Invalid call ID.")
+    if not slug:
+        routing = event
+        if not signed and not legacy_open:
+            if not call_id or not base.teler_webhook_secret:
+                raise HTTPException(401, "Invalid signature or timestamp")
+            # Never choose a workspace from an unauthenticated request body.
+            routing = await _verify_live_flow_call(base, call_id)
+        db = await run_in_threadpool(_managed, root, routing, call_id)
+        settings = await run_in_threadpool(resolve_settings, db, base)
+        if legacy_open and db.tenant_id != 1:
+            raise HTTPException(401, "Managed callbacks require signing.")
+    if (await run_in_threadpool(db.tenant))["status"] != "active":
+        raise HTTPException(403, "Workspace is inactive.")
+    if flow and not call_id and not legacy_open:
+        raise HTTPException(400, "Invalid flow call ID")
+    return db, settings, event, call_id
+
+
+@router.post("/api/v1/teler/t/{tenant_slug}/flow")
 @router.post("/api/v1/teler/flow")
 async def call_flow(request: Request, response: Response):
-    settings = request.app.state.settings
+    db, settings, _, call_id = await _callback(request, flow=True)
     base = urlsplit(settings.public_base_url)
     scheme = {"http": "ws", "https": "wss"}[base.scheme]
     path = base.path.rstrip("/") + "/ws/media"
     query = ""
+    if call_id:
+        await run_in_threadpool(db.admit, call_id, "flow")
+    else:
+        # Legacy sandbox callbacks can omit a call ID. There is no stream to reserve yet.
+        await run_in_threadpool(db.admit, "", "check")
     if settings.teler_webhook_secret:
-        body = await request.body()
-        ts = request.headers.get("X-Teler-Timestamp", "")
-        sig = request.headers.get("X-Teler-Signature", "")
-        if valid_signature(settings.teler_webhook_secret, ts, sig, body):
-            flow = _parse_flow_json(body)
-            call_id = _extract_flow_call_id(flow)
-            if not call_id:
-                raise HTTPException(400, "Invalid flow call ID")
-        else:
-            try:
-                flow = json.loads(body) if body else {}
-            except (ValueError, RecursionError):
-                flow = {}
-            diag = _flow_sig_diagnostics(settings.teler_webhook_secret, request.headers, body, flow)
-            logger.warning("Flow HMAC check missed; verifying via Teler API: %s", diag)
-            call_id = _extract_flow_call_id(flow)
-            if not call_id:
-                raise HTTPException(401, "Invalid signature or timestamp")
-            await _verify_live_flow_call(settings, call_id)
-        query = "token=" + issue_media_token(settings.teler_webhook_secret, call_id)
-        response.headers["Cache-Control"] = "no-store"
+        query = "token=" + issue_media_token(settings.teler_webhook_secret, call_id, db.tenant_id)
+    response.headers["Cache-Control"] = "no-store"
     if settings.teler_flow_mode == "dial":
         # Never allow a flow query parameter or caller-provided body to select a PSTN target.
         target = settings.human_handoff_number.strip()
@@ -253,15 +261,11 @@ async def call_flow(request: Request, response: Response):
     )
 
 
+@router.post("/api/v1/teler/t/{tenant_slug}/webhooks")
 @router.post("/api/v1/teler/webhooks")
 async def webhook(request: Request):
-    body = await _signed_body(request)
+    db, _, event, call_id = await _callback(request, flow=False)
     headers = request.headers
-    try:
-        event = json.loads(body)
-    except (ValueError, RecursionError) as exc:
-        raise HTTPException(400, "Invalid webhook JSON") from exc
-
     event_id = headers.get("X-Teler-Event-Id", "")
     if not event_id.strip() or not isinstance(event, dict) or event.get("id") != event_id:
         raise HTTPException(400, "Missing or inconsistent webhook event ID")
@@ -269,7 +273,18 @@ async def webhook(request: Request):
     if not isinstance(event_type, str) or not event_type.strip():
         raise HTTPException(400, "Missing webhook event type")
 
-    db = request.app.state.database
+    if await run_in_threadpool(db.webhook_received, event_id):
+        return {"duplicate": True}
+    if call_id:
+        await run_in_threadpool(db.check_callback_owner, call_id)
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        duration = (
+            data.get("duration_seconds") or data.get("duration") or event.get("duration_seconds")
+        )
+        if duration is not None and not re.fullmatch(r"[0-9]{1,9}", str(duration)):
+            raise HTTPException(400, "Invalid call duration.")
+        if event_type in {"call.initiated", "call.answered"}:
+            await run_in_threadpool(db.admit, call_id, "flow")
     inserted = await run_in_threadpool(
         db.record_webhook_receipt,
         event_id,
@@ -284,12 +299,24 @@ async def webhook(request: Request):
 
 @router.websocket("/ws/media")
 async def media(ws: WebSocket):
+    try:
+        # Check status before the handshake. The token is authenticated against
+        # the start frame inside bridge before opening any upstream connection.
+        hint = media_tenant(ws.query_params["token"]) if "token" in ws.query_params else 1
+        tenant = await run_in_threadpool(ws.app.state.database.for_tenant(hint).tenant)
+        if tenant["status"] != "active":
+            await ws.close(code=1008)
+            return
+    except (ValueError, LookupError):
+        await ws.accept()
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
         await bridge(ws)
     except WebSocketDisconnect:
         return
-    except ValueError:
+    except (ValueError, LookupError, VaultError):
         await ws.close(code=1008, reason="Invalid media stream")
     except Exception:
         await ws.close(code=1011, reason="Media session failed")

@@ -203,7 +203,7 @@ export function LiveCallControls({ detail, onChanged, shared }: {
       <form onSubmit={play} noValidate>
         <label htmlFor="audio-url">Play Audio URL</label>
         <input id="audio-url" name="media_url" type="url" inputMode="url" autoComplete="off" spellCheck={false}
-          placeholder="https://example.com/greeting.wav" value={url}
+          placeholder="HTTPS audio link…" value={url}
           disabled={!!busy} onChange={(e) => setUrl(e.target.value)} />
         <div className="play-target">
           <select aria-label="Playback destination" name="leg_id" value={legId}

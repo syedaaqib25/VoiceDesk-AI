@@ -5,11 +5,11 @@ import { useEffect, useState } from "react";
 import type { StreamLevels } from "@/lib/types";
 
 const stages = [
-  { name: "Call source", meta: "Inbound / outbound", icon: PhoneIncoming, detail: "A caller dials your FreJun number, or an operator starts an outbound call." },
-  { name: "FreJun Teler", meta: "WebSocket · 8 kHz", icon: Cable, detail: "Teler opens a bidirectional WebSocket and streams mono PCM audio to the bridge." },
-  { name: "PCM resampler", meta: "8 → 16 kHz", icon: AudioLines, detail: "The bridge converts caller audio to 16 kHz for Gemini and downsamples the reply to 8 kHz for playback." },
-  { name: "Gemini Live", meta: "16 in / 24 kHz out", icon: Headphones, detail: "The agent listens at 16 kHz and responds at 24 kHz using the selected playbook and voice." },
-  { name: "Call outcome", meta: "Booking / handoff", icon: Route, detail: "The agent can book an available slot or request a transfer to the configured human number." },
+  { name: "Call source", meta: "In / out", icon: PhoneIncoming, detail: "A caller dials your FreJun number, or an operator starts an outbound call." },
+  { name: "FreJun Teler", meta: "PCM · 8 kHz", icon: Cable, detail: "Teler opens a bidirectional WebSocket and streams mono PCM audio to the bridge." },
+  { name: "PCM resampler", meta: "8 → 16 kHz", icon: AudioLines, detail: "The bridge sends 16 kHz audio to Gemini and returns the reply to Teler at 8 kHz." },
+  { name: "Gemini Live", meta: "16 in / 24 out", icon: Headphones, detail: "The agent listens at 16 kHz and responds at 24 kHz using the selected playbook and voice." },
+  { name: "Call outcome", meta: "Book / transfer", icon: Route, detail: "The agent can book an available slot or request a transfer to the configured human number." },
 ];
 
 export function Waveform() {
@@ -80,7 +80,9 @@ export function VoicePipeline({ connected, source, callId, lastEvent }: Pipeline
   const [selected, setSelected] = useState(2);
   return <section className="pipeline" aria-labelledby="pipeline-title">
     <header className="pipeline-heading"><h2 id="pipeline-title"><Workflow aria-hidden="true" size={19}/>Voice pipeline</h2>
-      <span className="stream-indicator" data-connected={connected}><i aria-hidden="true"/>{connected ? "Event stream live" : "Event stream offline"}</span>
+      <span className="stream-indicator" data-connected={connected && !!callId}>
+        <i aria-hidden="true" />{!connected ? "Stream offline" : callId ? "Following call" : "Audio idle"}
+      </span>
     </header>
     <div className="signal-path" role="group" aria-label="Inspect a pipeline stage">
       {stages.map(({ name, meta, icon: Icon }, i) =>

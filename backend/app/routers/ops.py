@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 from typing import Any
 from uuid import uuid4
@@ -13,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.config import Settings
-from app.db import Database, SlotUnavailableError, utc_now_iso
+from app.db import AdmissionError, Database, SlotUnavailableError, utc_now_iso
 from app.models import (
     ActionTaskCreate,
     ActionTaskOut,
@@ -37,63 +36,61 @@ from app.models import (
     RoiSummaryOut,
     RuntimeStatusOut,
     TaskStatus,
+    TeamCreate,
+    TeamMember,
+    TeamPatch,
+    TelephonyUpdate,
     TransferCallRequest,
     VoiceOptionOut,
     WebhookReceiptOut,
     WhisperRequest,
 )
 from app.seed import CURATED_VOICES
-from app.services.auth import COOKIE, auth_required, session_user
+from app.services.auth import (
+    auth_required,
+    create_member,
+    list_team,
+    require_access,
+    require_active,
+    require_manager,
+    require_owner,
+    resolve_access,
+    update_member,
+)
 from app.services.event_hub import EventHub, get_event_hub
 from app.services.playbook_generator import GenerationError, generate_playbook
-from app.services.teler_client import open_teler_client
-
-
-def _require_ops_auth(request: Request) -> None:
-    """Validate operator credentials, allowing anonymous access only in open sandbox."""
-    expected = _settings(request).ops_api_token.strip()
-    authorization = request.headers.get("authorization", "")
-    bearer = authorization[7:] if authorization.lower().startswith("bearer ") else ""
-    query = (
-        request.query_params.get("token", "")
-        if request.scope["route"].path == "/api/v1/ops/events"
-        else ""
-    )
-    if expected and any(
-        hmac.compare_digest(value.strip().encode(), expected.encode())
-        for value in (bearer, request.headers.get("x-ops-token", ""), query)
-    ):
-        return
-    if session_user(_db(request), request.cookies.get(COOKIE)):
-        return
-    if auth_required(_db(request), _settings(request)):
-        raise HTTPException(status_code=401, detail="Operator authentication required.")
-
+from app.services.secrets_vault import vault_key_configured
+from app.services.teler_client import (
+    open_teler_client,
+    public_route,
+    resolve_settings,
+    update_route,
+)
 
 router = APIRouter(
     prefix="/api/v1/ops",
     tags=["ops"],
-    dependencies=[Depends(_require_ops_auth)],
+    dependencies=[Depends(require_access)],
 )
 
 
 def _db(request: Request) -> Database:
-    return request.app.state.database
+    return request.state.access.db
 
 
-def _settings(request: Request) -> Settings:
-    return request.app.state.settings
+async def _settings(request: Request) -> Settings:
+    return await run_in_threadpool(resolve_settings, _db(request), request.app.state.settings)
 
 
 def _hub(request: Request) -> EventHub:
     return get_event_hub(request.app)
 
 
-def _require_teler_configured(settings: Settings) -> None:
-    if not settings.teler_api_key.strip() or not settings.teler_from_number.strip():
+def _require_teler_configured(settings: Settings, *, outbound: bool = False) -> None:
+    if not settings.teler_api_key.strip() or (outbound and not settings.teler_from_number.strip()):
         raise HTTPException(
             status_code=503,
-            detail="Configure TELER_API_KEY and TELER_FROM_NUMBER in backend/.env first.",
+            detail="Configure a calling route for this workspace first.",
         )
 
 
@@ -114,7 +111,8 @@ def _record_and_publish(
             "call_id": call_id,
             "type": event_type,
             "data": payload,
-        }
+        },
+        tenant_id=db.tenant_id,
     )
 
 
@@ -125,26 +123,27 @@ async def _start_outbound_call(
     playbook_slug: str | None,
     lead_id: int | None,
 ) -> CallRecordOut:
-    settings = _settings(request)
-    _require_teler_configured(settings)
+    settings = await _settings(request)
     db = _db(request)
     hub = _hub(request)
 
     try:
+        if lead_id is not None:
+            await run_in_threadpool(db.get_lead, lead_id)
         playbook = await run_in_threadpool(
             lambda: db.get_playbook(playbook_slug) if playbook_slug else db.get_active_playbook()
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    _require_teler_configured(settings, outbound=True)
     idempotency_key = f"outbound-{uuid4().hex[:12]}"
     try:
-        async with open_teler_client(settings) as teler:
-            created = await teler.initiate(to_number, idempotency_key=idempotency_key)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Teler call initiation failed: {exc}") from exc
+        await run_in_threadpool(db.admit, idempotency_key, "outbound")
+    except AdmissionError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
-    def persist() -> CallRecordOut:
+    def persist(created) -> CallRecordOut:
         call_row = db.upsert_call(
             CallRecordUpsert(
                 id=created.id,
@@ -167,7 +166,15 @@ async def _start_outbound_call(
         )
         return call_row
 
-    return await run_in_threadpool(persist)
+    try:
+        try:
+            async with open_teler_client(settings) as teler:
+                created = await teler.initiate(to_number, idempotency_key=idempotency_key)
+        except Exception:
+            raise HTTPException(502, "Teler call initiation failed.") from None
+        return await run_in_threadpool(persist, created)
+    finally:
+        await run_in_threadpool(db.release, idempotency_key)
 
 
 # ------------------------------------------------------------------ Summary, Runtime & Voices
@@ -180,17 +187,20 @@ def _build_ws_media_url(public_base_url: str) -> str:
     return f"wss://{base}/ws/media" if base else "/ws/media"
 
 
-@router.get("/runtime", response_model=RuntimeStatusOut)
+@router.get("/runtime", response_model=RuntimeStatusOut, dependencies=[Depends(require_manager)])
 async def get_runtime_status(request: Request) -> RuntimeStatusOut:
     """Return non-secret environment readiness flags and FreJun webhook URLs."""
-    settings = _settings(request)
+    settings = await run_in_threadpool(
+        resolve_settings, _db(request), request.app.state.settings, status_only=True
+    )
     base = settings.public_base_url.strip().rstrip("/")
     checks = settings.ready_checks()
     return RuntimeStatusOut(
         environment=settings.environment,
+        vault_key_configured=vault_key_configured(settings),
         public_base_url=base,
-        flow_url=f"{base}/api/v1/teler/flow" if base else "/api/v1/teler/flow",
-        webhooks_url=f"{base}/api/v1/teler/webhooks" if base else "/api/v1/teler/webhooks",
+        flow_url=f"{base}{settings.callback_path}/flow",
+        webhooks_url=f"{base}{settings.callback_path}/webhooks",
         ws_media_url=_build_ws_media_url(base),
         teler_from_number=settings.teler_from_number.strip(),
         teler_api_configured=checks["teler_api"],
@@ -199,7 +209,7 @@ async def get_runtime_status(request: Request) -> RuntimeStatusOut:
         gemini_configured=checks["gemini_api"],
         handoff_env_configured=checks["handoff_env"],
         ops_auth_required=await run_in_threadpool(auth_required, _db(request), settings),
-        ready_for_calls=settings.is_ready(),
+        ready_for_calls=request.state.access.tenant.status == "active" and settings.is_ready(),
     )
 
 
@@ -225,15 +235,19 @@ async def list_playbooks(request: Request) -> list[PlaybookOut]:
     return await run_in_threadpool(_db(request).list_playbooks)
 
 
-@router.post("/playbooks", response_model=PlaybookOut)
+@router.post("/playbooks", response_model=PlaybookOut, dependencies=[Depends(require_manager)])
 async def create_playbook(request: Request, payload: PlaybookCreate) -> PlaybookOut:
     """Create a custom business vertical playbook."""
     return await _save_playbook(request, payload, generated=False)
 
 
-@router.post("/playbooks/generate", response_model=PlaybookOut)
+@router.post(
+    "/playbooks/generate",
+    response_model=PlaybookOut,
+    dependencies=[Depends(require_manager), Depends(require_active)],
+)
 async def generate_agent(request: Request, payload: PlaybookGenerateRequest) -> PlaybookOut:
-    key = _settings(request).gemini_api_key.strip()
+    key = (await _settings(request)).gemini_api_key.strip()
     if not key:
         raise HTTPException(503, "Agent generation requires a configured Gemini API key.")
     try:
@@ -261,12 +275,15 @@ async def _save_playbook(
             "type": "playbook.created",
             "call_id": None,
             "data": {"slug": playbook.slug, "is_active": playbook.is_active},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return playbook
 
 
-@router.delete("/playbooks/{slug}", response_model=PlaybookOut)
+@router.delete(
+    "/playbooks/{slug}", response_model=PlaybookOut, dependencies=[Depends(require_manager)]
+)
 async def delete_playbook(request: Request, slug: str) -> PlaybookOut:
     try:
         active = await run_in_threadpool(_db(request).delete_playbook, slug)
@@ -279,12 +296,17 @@ async def delete_playbook(request: Request, slug: str) -> PlaybookOut:
             "type": "playbook.deleted",
             "call_id": None,
             "data": {"slug": slug, "active_slug": active.slug},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return active
 
 
-@router.post("/playbooks/{slug}/activate", response_model=PlaybookOut)
+@router.post(
+    "/playbooks/{slug}/activate",
+    response_model=PlaybookOut,
+    dependencies=[Depends(require_manager)],
+)
 async def activate_playbook(request: Request, slug: str) -> PlaybookOut:
     """Set the active business playbook used for incoming/outgoing calls and KPIs."""
     db = _db(request)
@@ -293,11 +315,16 @@ async def activate_playbook(request: Request, slug: str) -> PlaybookOut:
         playbook = await run_in_threadpool(db.set_active_playbook, slug)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    hub.publish({"type": "playbook.activated", "call_id": None, "data": {"slug": slug}})
+    hub.publish(
+        {"type": "playbook.activated", "call_id": None, "data": {"slug": slug}},
+        tenant_id=_db(request).tenant_id,
+    )
     return playbook
 
 
-@router.patch("/playbooks/{slug}", response_model=PlaybookOut)
+@router.patch(
+    "/playbooks/{slug}", response_model=PlaybookOut, dependencies=[Depends(require_manager)]
+)
 async def update_playbook(request: Request, slug: str, payload: PlaybookUpdate) -> PlaybookOut:
     """Update voice, language, handoff number, hours, FAQ, prompt, or ticket value."""
     db = _db(request)
@@ -313,7 +340,8 @@ async def update_playbook(request: Request, slug: str, payload: PlaybookUpdate) 
             "type": "playbook.updated",
             "call_id": None,
             "data": {"slug": slug, "voice_name": playbook.voice_name},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return playbook
 
@@ -345,7 +373,9 @@ async def get_call_detail(request: Request, call_id: str) -> CallDetailOut:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.post("/calls/outbound", response_model=CallRecordOut)
+@router.post(
+    "/calls/outbound", response_model=CallRecordOut, dependencies=[Depends(require_active)]
+)
 async def create_outbound_call(request: Request, payload: OutboundCallRequest) -> CallRecordOut:
     """Trigger an outbound AI receptionist or recovery call via FreJun Teler."""
     return await _start_outbound_call(
@@ -356,13 +386,12 @@ async def create_outbound_call(request: Request, payload: OutboundCallRequest) -
     )
 
 
-@router.post("/calls/{call_id}/transfer")
+@router.post("/calls/{call_id}/transfer", dependencies=[Depends(require_active)])
 async def transfer_call(
     request: Request, call_id: str, payload: TransferCallRequest
 ) -> dict[str, str]:
-    """Forward an active call to a human operator (target override -> playbook -> .env)."""
-    settings = _settings(request)
-    _require_teler_configured(settings)
+    """Transfer an active call using the override, SIP, playbook or default target."""
+    settings = await _settings(request)
     db = _db(request)
     hub = _hub(request)
 
@@ -373,8 +402,10 @@ async def transfer_call(
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    _require_teler_configured(settings)
     target = (
         (payload.target_number or "").strip()
+        or settings.sip_handoff_uri
         or playbook.handoff_number.strip()
         or settings.human_handoff_number.strip()
     )
@@ -389,7 +420,7 @@ async def transfer_call(
         async with open_teler_client(settings) as teler:
             await teler.transfer_call(call_id, target, idempotency_key=idempotency_key)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Teler transfer failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Teler transfer failed.") from exc
 
     def record_transfer() -> None:
         db.upsert_call(
@@ -418,8 +449,7 @@ async def transfer_call(
 @router.post("/calls/{call_id}/hangup")
 async def hangup_call(request: Request, call_id: str) -> dict[str, str]:
     """Hang up an active call via Teler."""
-    settings = _settings(request)
-    _require_teler_configured(settings)
+    settings = await _settings(request)
     db = _db(request)
     hub = _hub(request)
 
@@ -428,11 +458,12 @@ async def hangup_call(request: Request, call_id: str) -> dict[str, str]:
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    _require_teler_configured(settings)
     try:
         async with open_teler_client(settings) as teler:
             await teler.hangup(call_id, idempotency_key=f"hangup-{call_id}-{uuid4().hex[:8]}")
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Teler hangup failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Teler hangup failed.") from exc
 
     def record_hangup() -> None:
         db.upsert_call(
@@ -452,13 +483,23 @@ async def hangup_call(request: Request, call_id: str) -> dict[str, str]:
 
 async def _log_control(request: Request, call_id: str, kind: str, data: dict) -> None:
     row = await run_in_threadpool(_db(request).record_call_event, call_id, kind, data)
-    _hub(request).publish({"id": row.id, "type": kind, "call_id": call_id, "data": data})
+    _hub(request).publish(
+        {"id": row.id, "type": kind, "call_id": call_id, "data": data},
+        tenant_id=_db(request).tenant_id,
+    )
 
 
-@router.post("/calls/{call_id}/whisper")
+@router.post("/calls/{call_id}/whisper", dependencies=[Depends(require_active)])
 async def whisper(request: Request, call_id: str, payload: WhisperRequest) -> dict:
+    db = _db(request)
+    try:
+        await run_in_threadpool(db.get_call, call_id)
+    except LookupError as exc:
+        raise HTTPException(409, "Call has no live AI session.") from exc
     sessions = request.app.state.live_sessions
-    session = sessions.get(call_id)
+    # Preserve the default-tenant session key used by legacy media connections.
+    session_key = call_id if db.tenant_id == 1 else (db.tenant_id, call_id)
+    session = sessions.get(session_key)
     if session is None:
         raise HTTPException(409, "Call has no live AI session.")
     instruction = (
@@ -468,7 +509,7 @@ async def whisper(request: Request, call_id: str, payload: WhisperRequest) -> di
     try:
         await session.send_text(instruction)
     except Exception:
-        if sessions.get(call_id) is not session:
+        if sessions.get(session_key) is not session:
             raise HTTPException(409, "Call is no longer live.") from None
         raise HTTPException(502, "Unable to deliver coaching to the live session.") from None
     # Audit delivery without retaining coaching text in the transcript or SSE feed.
@@ -477,12 +518,12 @@ async def whisper(request: Request, call_id: str, payload: WhisperRequest) -> di
 
 
 async def _control_settings(request: Request, call_id: str) -> Settings:
-    settings = _settings(request)
-    _require_teler_configured(settings)
+    settings = await _settings(request)
     try:
         await run_in_threadpool(_db(request).get_call, call_id)
     except LookupError as exc:
         raise HTTPException(404, "Call not found.") from exc
+    _require_teler_configured(settings)
     return settings
 
 
@@ -496,7 +537,7 @@ async def list_call_legs(request: Request, call_id: str) -> list[dict]:
         raise HTTPException(502, "Unable to retrieve Teler call legs.") from None
 
 
-@router.post("/calls/{call_id}/play")
+@router.post("/calls/{call_id}/play", dependencies=[Depends(require_active)])
 async def play_audio(request: Request, call_id: str, payload: PlayCallRequest) -> dict:
     settings = await _control_settings(request, call_id)
     try:
@@ -513,11 +554,10 @@ async def play_audio(request: Request, call_id: str, payload: PlayCallRequest) -
     return {"status": "submitted", "call_id": call_id, "leg_id": payload.leg_id}
 
 
-@router.post("/calls/{call_id}/mute")
+@router.post("/calls/{call_id}/mute", dependencies=[Depends(require_active)])
 async def mute_call(request: Request, call_id: str, payload: MuteCallRequest) -> dict[str, Any]:
     """Mute or unmute a specific call leg."""
-    settings = _settings(request)
-    _require_teler_configured(settings)
+    settings = await _settings(request)
     db = _db(request)
     hub = _hub(request)
 
@@ -526,6 +566,7 @@ async def mute_call(request: Request, call_id: str, payload: MuteCallRequest) ->
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    _require_teler_configured(settings)
     try:
         async with open_teler_client(settings) as teler:
             await teler.mute(
@@ -535,7 +576,7 @@ async def mute_call(request: Request, call_id: str, payload: MuteCallRequest) ->
                 idempotency_key=f"mute-{call_id}-{uuid4().hex[:8]}",
             )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Teler mute failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Teler mute failed.") from exc
 
     await run_in_threadpool(
         _record_and_publish,
@@ -548,11 +589,10 @@ async def mute_call(request: Request, call_id: str, payload: MuteCallRequest) ->
     return {"status": "ok", "call_id": call_id, "on": payload.on}
 
 
-@router.post("/calls/{call_id}/dtmf")
+@router.post("/calls/{call_id}/dtmf", dependencies=[Depends(require_active)])
 async def send_dtmf(request: Request, call_id: str, payload: DtmfCallRequest) -> dict[str, str]:
     """Send DTMF keypad tones into an active call."""
-    settings = _settings(request)
-    _require_teler_configured(settings)
+    settings = await _settings(request)
     db = _db(request)
     hub = _hub(request)
 
@@ -561,6 +601,7 @@ async def send_dtmf(request: Request, call_id: str, payload: DtmfCallRequest) ->
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    _require_teler_configured(settings)
     try:
         async with open_teler_client(settings) as teler:
             await teler.dtmf(
@@ -569,7 +610,7 @@ async def send_dtmf(request: Request, call_id: str, payload: DtmfCallRequest) ->
                 idempotency_key=f"dtmf-{call_id}-{uuid4().hex[:8]}",
             )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Teler DTMF failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Teler DTMF failed.") from exc
 
     await run_in_threadpool(
         _record_and_publish,
@@ -585,7 +626,7 @@ async def send_dtmf(request: Request, call_id: str, payload: DtmfCallRequest) ->
 @router.get("/calls/{call_id}/recording")
 async def get_call_recording(request: Request, call_id: str) -> dict[str, str]:
     """Return a stored or freshly signed Teler download URL for a call recording."""
-    settings = _settings(request)
+    settings = await _settings(request)
     db = _db(request)
 
     try:
@@ -626,9 +667,7 @@ async def get_call_recording(request: Request, call_id: str) -> dict[str, str]:
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=502, detail=f"Teler recording lookup failed: {exc}"
-        ) from exc
+        raise HTTPException(status_code=502, detail="Teler recording lookup failed.") from exc
 
     return {"call_id": call_id, "recording_id": recording_id, "recording_url": signed_url}
 
@@ -672,7 +711,8 @@ async def create_appointment(request: Request, payload: AppointmentCreate) -> Ap
             "type": "appointment.booked",
             "call_id": appt.call_id,
             "data": {"appointment_id": appt.id, "slot_start": appt.slot_start},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return appt
 
@@ -702,7 +742,8 @@ async def reschedule_appointment(
             "type": "appointment.rescheduled",
             "call_id": appt.call_id,
             "data": {"appointment_id": appt.id, "slot_start": appt.slot_start},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return appt
 
@@ -721,7 +762,8 @@ async def cancel_appointment(request: Request, appointment_id: int) -> Appointme
             "type": "appointment.cancelled",
             "call_id": appt.call_id,
             "data": {"appointment_id": appt.id},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return appt
 
@@ -747,12 +789,15 @@ async def create_lead(request: Request, payload: LeadCreate) -> LeadOut:
             "type": "lead.created",
             "call_id": None,
             "data": {"lead_id": lead.id, "playbook_slug": lead.playbook_slug},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return lead
 
 
-@router.post("/leads/{lead_id}/recover", response_model=CallRecordOut)
+@router.post(
+    "/leads/{lead_id}/recover", response_model=CallRecordOut, dependencies=[Depends(require_active)]
+)
 async def recover_lead(request: Request, lead_id: int) -> CallRecordOut:
     """Launch an automated outbound AI callback to recover a missed-call lead."""
     try:
@@ -769,7 +814,9 @@ async def recover_lead(request: Request, lead_id: int) -> CallRecordOut:
 
 
 # ------------------------------------------------------------------ Webhooks, Tasks & SSE
-@router.get("/webhooks", response_model=list[WebhookReceiptOut])
+@router.get(
+    "/webhooks", response_model=list[WebhookReceiptOut], dependencies=[Depends(require_manager)]
+)
 async def list_webhooks(
     request: Request, limit: int = Query(default=50, ge=1, le=200)
 ) -> list[WebhookReceiptOut]:
@@ -802,15 +849,14 @@ async def create_task(request: Request, payload: ActionTaskCreate) -> ActionTask
             "type": "task.created",
             "call_id": task.call_id,
             "data": {"task_id": task.id, "kind": task.kind, "playbook_slug": task.playbook_slug},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return task
 
 
 @router.patch("/tasks/{task_id}", response_model=ActionTaskOut)
-async def update_task(
-    request: Request, task_id: int, payload: ActionTaskUpdate
-) -> ActionTaskOut:
+async def update_task(request: Request, task_id: int, payload: ActionTaskUpdate) -> ActionTaskOut:
     """Update status or wording of an existing action task."""
     db = _db(request)
     hub = _hub(request)
@@ -827,7 +873,8 @@ async def update_task(
                 "status": task.status,
                 "playbook_slug": task.playbook_slug,
             },
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return task
 
@@ -847,14 +894,22 @@ async def delete_task(request: Request, task_id: int) -> dict[str, int]:
             "type": "task.deleted",
             "call_id": existing.call_id,
             "data": {"task_id": task_id, "playbook_slug": existing.playbook_slug},
-        }
+        },
+        tenant_id=_db(request).tenant_id,
     )
     return {"deleted": task_id}
 
 
 async def _still_authorized(request: Request) -> bool:
     try:
-        await run_in_threadpool(_require_ops_auth, request)
+        current = await run_in_threadpool(resolve_access, request)
+        original = request.state.access
+        if (current.tenant.id, current.user_id, current.is_superadmin) != (
+            original.tenant.id,
+            original.user_id,
+            original.is_superadmin,
+        ):
+            return False
     except HTTPException:
         return False
     return True
@@ -867,7 +922,7 @@ async def stream_events(request: Request) -> StreamingResponse:
 
     async def event_stream():
         yield 'event: ready\ndata: {"status":"connected"}\n\n'
-        async with hub.subscribe() as queue:
+        async with hub.subscribe(_db(request).tenant_id) as queue:
             while True:
                 if await request.is_disconnected():
                     return
@@ -888,3 +943,34 @@ async def stream_events(request: Request) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
     )
+
+
+# Team mutations are serialized with role checks and session revocation.
+@router.get("/team", dependencies=[Depends(require_manager)])
+def team(request: Request) -> list[TeamMember]:
+    return list_team(request.state.access)
+
+
+@router.post("/team", status_code=201, dependencies=[Depends(require_manager)])
+def invite(request: Request, payload: TeamCreate) -> TeamMember:
+    return create_member(request.state.access, payload)
+
+
+@router.patch("/team/{user_id}", dependencies=[Depends(require_manager)])
+def edit_member(request: Request, user_id: int, payload: TeamPatch) -> TeamMember:
+    return update_member(request.state.access, user_id, payload)
+
+
+@router.delete("/team/{user_id}", status_code=204, dependencies=[Depends(require_manager)])
+def disable_member(request: Request, user_id: int) -> None:
+    update_member(request.state.access, user_id, TeamPatch(is_active=False))
+
+
+@router.get("/telephony", dependencies=[Depends(require_manager)])
+def telephony(request: Request) -> dict:
+    return public_route(_db(request), request.app.state.settings)
+
+
+@router.put("/telephony", dependencies=[Depends(require_owner)])
+def change_telephony(request: Request, payload: TelephonyUpdate) -> dict:
+    return update_route(_db(request), request.app.state.settings, payload)

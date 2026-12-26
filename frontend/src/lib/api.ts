@@ -1,4 +1,5 @@
 import type {
+  AdminTenant, Invite, PasswordChange, RouteUpdate, Signup, TeamMember, TeamPatch, Telephony, TenantPatch,
   ActionTask,
   ActionTaskCreate,
   ActionTaskUpdate,
@@ -57,9 +58,17 @@ export function setOpsToken(token: string): void {
   }
 }
 
+// One mounted console per browser tab. Scope expires with its workspace.
+let inspection = "";
+export function inspectWorkspace(slug: string) {
+  inspection = slug;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const isOps = path.startsWith("/api/v1/ops/");
-  const token = isOps ? getOpsToken() : "";
+  const secured = isOps || path.startsWith("/api/v1/admin/");
+  const scope = isOps ? inspection : "";
+  const token = secured ? getOpsToken() : "";
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     credentials: "include",
@@ -67,21 +76,29 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     headers: {
       "Content-Type": "application/json",
       ...(token ? { "X-Ops-Token": token } : {}),
+      ...(scope ? { "X-Tenant-Slug": scope } : {}),
       ...(init?.headers ?? {}),
     },
   });
+  if (isOps && scope !== inspection) throw new Error("Workspace changed.");
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     try {
-      const errBody = (await response.json()) as { detail?: string };
+      const errBody = (await response.json()) as { detail?: unknown };
       if (typeof errBody.detail === "string") {
         message = errBody.detail;
+      } else if (response.status === 422 && Array.isArray(errBody.detail)) {
+        // Validation details can include raw credential inputs. Only surface the field name.
+        const field = errBody.detail[0]?.loc?.at(-1);
+        message = typeof field === "string" && /^[a-z_]+$/.test(field) && field !== "body"
+          ? "Check the value for " + field.replaceAll("_", " ") + "."
+          : "Check the supplied values and try again.";
       }
     } catch {
       // ignore non-JSON error body
     }
     if (response.status === 401) {
-      if (isOps && typeof window !== "undefined") {
+      if (secured && typeof window !== "undefined") {
         window.dispatchEvent(new Event("voicedesk:unauthorized"));
       }
       throw new OpsAuthError(message);
@@ -99,6 +116,12 @@ export function fetchMe() {
 export function login(email: string, password: string) {
   return requestJson<UserProfile>("/api/v1/auth/login", {
     method: "POST", body: JSON.stringify({ email, password }),
+  });
+}
+
+export function changePassword(payload: PasswordChange) {
+  return requestJson<UserProfile>("/api/v1/auth/password", {
+    method: "POST", body: JSON.stringify(payload),
   });
 }
 
@@ -120,7 +143,11 @@ export function deletePlaybook(slug: string) {
 
 export function getEventsUrl(): string {
   const token = getOpsToken();
-  const suffix = token ? `?token=${encodeURIComponent(token)}` : "";
+  // Native EventSource cannot send X-Tenant-Slug.
+  const query = new URLSearchParams();
+  if (token) query.set("token", token);
+  if (inspection) query.set("tenant_slug", inspection);
+  const suffix = query.size ? "?" + query.toString() : "";
   if (API_BASE) {
     return `${API_BASE}/api/v1/ops/events${suffix}`;
   }
@@ -339,5 +366,40 @@ export function muteCall(callId: string, legId: string, on: boolean) {
 export function playCallAudio(callId: string, mediaUrl: string, legId?: string) {
   return requestJson<ControlResult & { leg_id: string | null }>(callPath(callId, "play"), {
     method: "POST", body: JSON.stringify({ media_url: mediaUrl, leg_id: legId }),
+  });
+}
+
+export function signup(payload: Signup) {
+  return requestJson<UserProfile>("/api/v1/auth/signup", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function fetchTeam() {
+  return requestJson<TeamMember[]>("/api/v1/ops/team");
+}
+
+export function inviteMember(payload: Invite) {
+  return requestJson<TeamMember>("/api/v1/ops/team", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function changeMember(id: number, patch: TeamPatch) {
+  return requestJson<TeamMember>("/api/v1/ops/team/" + id, { method: "PATCH", body: JSON.stringify(patch) });
+}
+
+export function fetchTelephony() {
+  return requestJson<Telephony>("/api/v1/ops/telephony");
+}
+
+export function saveTelephony(patch: RouteUpdate) {
+  return requestJson<Telephony>("/api/v1/ops/telephony", { method: "PUT", body: JSON.stringify(patch) });
+}
+
+export function fetchTenants() {
+  return requestJson<AdminTenant[]>("/api/v1/admin/tenants");
+}
+
+export function provisionTenant(slug: string, patch: TenantPatch) {
+  const suffix = "managed_did_number" in patch ? "/telephony" : "";
+  return requestJson<AdminTenant>("/api/v1/admin/tenants/" + encodeURIComponent(slug) + suffix, {
+    method: "PATCH", body: JSON.stringify(patch),
   });
 }

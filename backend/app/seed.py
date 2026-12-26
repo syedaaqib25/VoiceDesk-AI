@@ -133,3 +133,33 @@ def seed_defaults(db: Database) -> None:
     db.init_schema()
     for index, playbook in enumerate(DEFAULT_PLAYBOOKS):
         db.insert_playbook_if_missing(playbook, is_active=(index == 0))
+
+
+def starter_playbook(business_name: str, industry: str) -> PlaybookBase:
+    """Reuse vertical defaults without copying demo pricing, addresses or identifiers."""
+    category = industry.casefold()
+    preset = next(
+        (
+            p
+            for p in DEFAULT_PLAYBOOKS
+            if p.slug.split("-")[0] in category or p.industry.casefold() == category
+        ),
+        None,
+    )
+    return PlaybookBase(
+        slug=preset.slug if preset else "reception",
+        name=preset.name if preset else f"{industry} Receptionist",
+        industry=industry,
+        business_name=business_name,
+        greeting=f"Thank you for calling {business_name}. How can I help you today?",
+        system_prompt=(
+            f"You are the {industry} receptionist for {business_name}. "
+            "Help callers check availability, book and reschedule appointments. "
+            "Confirm the caller name, number, service and time before booking. "
+            "Do not guess prices or policies. Record a follow-up if you cannot answer."
+        ),
+        avg_ticket_value=preset.avg_ticket_value if preset else 1,
+        open_hour=preset.open_hour if preset else 9,
+        close_hour=preset.close_hour if preset else 18,
+        slot_minutes=preset.slot_minutes if preset else 30,
+    )

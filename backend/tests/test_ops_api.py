@@ -498,3 +498,587 @@ def test_leg_controls_and_private_whisper_errors(client, monkeypatch, settings):
         "call.play_requested"
     ] * 2
     assert [e.event_type for e in db.list_call_events("cs_live")] == ["call.play_requested"] * 2
+
+
+AUTH = "/api/v1/auth"
+OPS = "/api/v1/ops"
+ADMIN = "/api/v1/admin/tenants"
+TEAM = OPS + "/team"
+
+
+def member(name, role="agent"):
+    return {
+        "full_name": name,
+        "email": name + "@example.test",
+        "password": "local-fixture-only",
+        "role": role,
+    }
+
+
+def business(name, mode="managed"):
+    data = member(name)
+    data.pop("role")
+    return {
+        **data,
+        "business_name": "Clinic Group",
+        "industry": "Dental",
+        "requested_channels": 3,
+        "billing_mode": mode,
+        "byo_terms_accepted": mode == "byo_frejun",
+    }
+
+
+def register(client, name, mode="managed"):
+    result = client.post(AUTH + "/signup", json=business(name, mode))
+    assert result.status_code == 201
+    assert "httponly" in result.headers["set-cookie"].lower()
+    profile = result.json()
+    assert profile["role"] == "owner" and not profile["is_superadmin"]
+    assert profile["tenant_id"] == profile["tenant"]["id"] != 1
+    assert client.get(AUTH + "/me").json() == profile
+    return profile
+
+
+def sign_in(client, name):
+    data = member(name)
+    result = client.post(AUTH + "/login", json={k: data[k] for k in ("email", "password")})
+    assert result.status_code == 200
+    return result.json()
+
+
+def test_signup_validation_rate_limit_and_atomicity(client):
+    data = business("byo", "byo_frejun")
+    for invalid in (
+        {"byo_terms_accepted": False},
+        {"byo_terms_accepted": "true"},
+        {"requested_channels": 0},
+        {"requested_channels": 51},
+        {"requested_channels": True},
+        {"role": "admin"},
+        {"is_superadmin": True},
+    ):
+        result = client.post(AUTH + "/signup", json={**data, **invalid})
+        assert result.status_code == 422
+        assert data["password"] not in result.text
+    data.pop("byo_terms_accepted")
+    assert client.post(AUTH + "/signup", json=data).status_code == 422
+    profile = register(client, "byo", "byo_frejun")
+    assert profile["tenant"]["status"] == "active"
+    assert profile["tenant"]["terms_accepted_at"]
+    assert "notes" not in profile["tenant"]
+    books = client.get(OPS + "/playbooks").json()
+    assert len(books) == 1 and books[0]["is_active"]
+    assert books[0]["business_name"] == "Clinic Group" and books[0]["industry"] == "Dental"
+    assert "SmileCraft" not in str(books)
+    for _ in range(4):
+        assert client.post(AUTH + "/signup", json=business("BYO")).status_code == 409
+    assert client.post(AUTH + "/signup", json=business("byo")).status_code == 429
+    with client.app.state.database.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tenants").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+    assert client.get(AUTH + "/me").json() == profile
+
+
+def test_platform_provisioning_override_and_spend_guards(client, settings, monkeypatch):
+    import secrets
+    from unittest.mock import Mock
+
+    settings.ops_api_token = secrets.token_urlsafe()
+    platform = {"X-Ops-Token": settings.ops_api_token}
+    profile = register(client, "managed")
+    tenant = profile["tenant"]
+    slug = tenant["slug"]
+    assert tenant["status"] == "pending_setup" and not tenant["terms_accepted_at"]
+    override = {"X-Tenant-Slug": slug}
+    for path in ["/summary", "/events", "/team", "/playbooks"]:
+        assert client.get(OPS + path, headers=override).status_code == 403
+        assert client.get(OPS + path, params={"tenant_slug": slug}).status_code == 403
+    assert client.get(ADMIN).status_code == 403
+    assert client.patch(ADMIN + "/" + slug, json={"status": "active"}).status_code == 403
+    assert len(client.get(ADMIN, headers=platform).json()) == 2
+    for params, headers in [({}, platform | override), ({"tenant_slug": slug}, platform)]:
+        summary = client.get(OPS + "/summary", params=params, headers=headers).json()
+        assert summary["business_name"] == "Clinic Group"
+    assert (
+        client.get(OPS + "/summary", headers=platform | {"X-Tenant-Slug": "missing"}).status_code
+        == 404
+    )
+    lead = client.post(OPS + "/leads", json={"name": "Test", "phone": "+12025550101"}).json()
+    provider = Mock(side_effect=AssertionError("provider called"))
+    monkeypatch.setattr(ops_router, "open_teler_client", provider)
+    monkeypatch.setattr(ops_router, "generate_playbook", provider)
+    for status in ("pending_setup", "suspended"):
+        if status == "suspended":
+            updated = client.patch(
+                ADMIN + "/" + slug,
+                headers=platform,
+                json={"status": status, "monthly_minute_cap": 300, "max_concurrent_calls": 2},
+            )
+            assert updated.status_code == 200 and updated.json()["monthly_minute_cap"] == 300
+        assert client.get(AUTH + "/me").json()["tenant"]["status"] == status
+        assert (
+            client.post(OPS + "/calls/outbound", json={"to_number": "+12025550101"}).status_code
+            == 403
+        )
+        assert client.post(OPS + "/leads/" + str(lead["id"]) + "/recover").status_code == 403
+        assert (
+            client.post(
+                OPS + "/playbooks/generate", json={"prompt": "Book dental visits"}
+            ).status_code
+            == 403
+        )
+    provider.assert_not_called()
+    assert client.patch(ADMIN + "/1", headers=platform, json={"status": "suspended"}).is_success
+    assert client.post("/api/v1/teler/flow", json={}).status_code == 403
+    from starlette.websockets import WebSocketDisconnect
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/media"):
+            pytest.fail("Suspended workspace connected.")
+
+
+def test_team_permissions_and_immediate_revocation(client):
+    from app.services.auth import COOKIE
+
+    owner = register(client, "chief")
+    owner_path = TEAM + "/" + str(owner["id"])
+    assert client.delete(owner_path).status_code == 409
+    assert client.patch(owner_path, json={"role": "admin"}).status_code == 409
+    assert client.put(OPS + "/telephony", json={"requested_channels": 4}).status_code == 200
+    manager = client.post(TEAM, json=member("manager", "admin")).json()
+    manager_path = TEAM + "/" + str(manager["id"])
+    # Independent sessions: login rotation must not be the reason for revocation.
+    client.cookies.clear()
+    assert sign_in(client, "manager")["role"] == "admin"
+    original = client.cookies.get(COOKIE)
+    assert client.get(ADMIN).status_code == 403
+    assert client.get(OPS + "/telephony").status_code == 200
+    assert client.put(OPS + "/telephony", json={"requested_channels": 1}).status_code == 403
+    assert client.post(OPS + "/playbooks/dental-clinic/activate").is_success
+    for role in ("admin", "owner"):
+        assert client.post(TEAM, json=member("someone", role)).status_code == 403
+    for path in (owner_path, manager_path):
+        assert client.patch(path, json={"role": "agent"}).status_code == 403
+        assert client.delete(path).status_code == 403
+    agent = client.post(TEAM, json=member("operator")).json()
+    agent_path = TEAM + "/" + str(agent["id"])
+    assert client.get(TEAM).json() == [agent]
+    assert client.patch(agent_path, json={"role": "admin"}).status_code == 403
+    assert client.patch(agent_path, json={"full_name": "Operator"}).is_success
+    client.cookies.clear()
+    sign_in(client, "operator")
+    agent_session = client.cookies.get(COOKIE)
+    for path in [TEAM, ADMIN, OPS + "/telephony", OPS + "/runtime", OPS + "/webhooks"]:
+        assert client.get(path).status_code == 403
+    for verb, path in [
+        ("post", "/playbooks"),
+        ("post", "/playbooks/generate"),
+        ("patch", "/playbooks/dental-clinic"),
+        ("delete", "/playbooks/dental-clinic"),
+        ("post", "/playbooks/dental-clinic/activate"),
+        ("post", "/team"),
+        ("put", "/telephony"),
+    ]:
+        assert client.request(verb, OPS + path, json={}).status_code == 403
+    assert client.post(OPS + "/tasks", json={"title": "Call back"}).is_success
+    client.cookies.clear()
+    client.cookies.set(COOKIE, original)
+    assert client.delete(agent_path).status_code == 204
+    assert client.patch(agent_path, json={"is_active": True}).is_success
+    client.cookies.clear()
+    client.cookies.set(COOKIE, agent_session)
+    assert client.get(AUTH + "/me").status_code == 401
+    client.cookies.clear()
+    sign_in(client, "chief")
+    assert client.patch(manager_path, json={"role": "agent"}).is_success
+    client.cookies.clear()
+    client.cookies.set(COOKIE, original)
+    assert client.get(OPS + "/summary").status_code == 401
+    assert sign_in(client, "manager")["role"] == "agent"
+
+
+def test_ops_tenant_boundaries_and_fanout(client, settings, monkeypatch):
+    import secrets
+    from unittest.mock import Mock
+
+    from app.models import CallRecordUpsert
+    from app.services.event_hub import get_event_hub
+
+    first = register(client, "first", "byo_frejun")
+    db = client.app.state.database.for_tenant(first["tenant_id"])
+    call_id = "scope-first"
+    db.upsert_call(CallRecordUpsert(id=call_id, direction="inbound"))
+    db.record_call_event(call_id, "private")
+    db.record_webhook_receipt("first", "private", signature_valid=True)
+    client.app.state.live_sessions[(db.tenant_id, call_id)] = SimpleNamespace(send_text=AsyncMock())
+    lead = client.post(OPS + "/leads", json={"name": "Test", "phone": "+12025550101"}).json()
+    appointment = {
+        "caller_name": "Test",
+        "caller_phone": "+12025550101",
+        "service_type": "Visit",
+        "slot_start": "2030-01-02T10:00",
+    }
+    booked = client.post(OPS + "/appointments", json=appointment).json()
+    task = client.post(OPS + "/tasks", json={"title": "Private"}).json()
+    second = register(client, "second", "byo_frejun")
+    assert first["tenant"]["slug"] != second["tenant"]["slug"]
+    for path in ("calls", "appointments", "tasks", "leads", "webhooks"):
+        assert client.get(OPS + "/" + path).json() == []
+    assert client.get(OPS + "/summary").json()["total_calls"] == 0
+    assert client.get(OPS + "/calls/" + call_id).status_code == 404
+    assert client.get(OPS + "/calls/" + call_id + "/recording").status_code == 404
+    assert client.get(OPS + "/calls/" + call_id + "/legs").status_code == 404
+    assert client.delete(TEAM + "/" + str(first["id"])).status_code == 404
+    assert client.delete(OPS + "/tasks/" + str(task["id"])).status_code == 404
+    assert (
+        client.post(OPS + "/tasks", json={"title": "Other", "call_id": call_id}).status_code == 404
+    )
+    assert client.post(OPS + "/appointments/" + str(booked["id"]) + "/cancel").status_code == 404
+    assert (
+        client.post(OPS + "/appointments", json=appointment | {"lead_id": lead["id"]}).status_code
+        == 400
+    )
+    assert client.post(OPS + "/appointments", json=appointment).is_success
+    assert db.list_appointments()[0].status == "booked"
+    provider = Mock(side_effect=AssertionError("provider called"))
+    monkeypatch.setattr(ops_router, "open_teler_client", provider)
+    assert client.post(OPS + "/leads/" + str(lead["id"]) + "/recover").status_code == 404
+    dial = {"to_number": "+12025550101", "lead_id": lead["id"]}
+    assert client.post(OPS + "/calls/outbound", json=dial).status_code == 404
+    assert (
+        client.post(OPS + "/calls/outbound", json={"to_number": dial["to_number"]}).status_code
+        == 503
+    )
+    for action, data in [
+        ("hangup", {}),
+        ("transfer", {}),
+        ("play", {"media_url": "https://example.test/a"}),
+        ("dtmf", {"digits": "1"}),
+        ("mute", {"leg_id": "cl_one"}),
+        ("whisper", {"message": "Private"}),
+    ]:
+        response = client.post(OPS + "/calls/" + call_id + "/" + action, json=data)
+        assert response.status_code in (404, 409)
+    provider.assert_not_called()
+    client.app.state.live_sessions[(db.tenant_id, call_id)].send_text.assert_not_awaited()
+
+    hub = get_event_hub(client.app)
+    subscriptions = [hub.subscribe(i) for i in (1, first["tenant_id"], second["tenant_id"])]
+    default, left, right = [client.portal.call(sub.__aenter__) for sub in subscriptions]
+    try:
+        assert client.post(OPS + "/tasks", json={"title": "Second workspace"}).is_success
+        assert right.get_nowait()["type"] == "task.created"
+        assert left.empty() and default.empty()
+        settings.ops_api_token = secrets.token_urlsafe()
+        headers = {"X-Ops-Token": settings.ops_api_token, "X-Tenant-Slug": first["tenant"]["slug"]}
+        assert client.post(OPS + "/tasks", headers=headers, json={"title": "Inspected"}).is_success
+        assert left.get_nowait()["type"] == "task.created"
+        client.portal.call(hub.publish, {"type": "legacy"})
+        assert default.get_nowait()["type"] == "legacy"
+        assert right.empty() and left.empty()
+    finally:
+        for sub in subscriptions:
+            client.portal.call(sub.__aexit__, None, None, None)
+
+
+def test_env_platform_and_provisioned_agent_call_controls(settings, monkeypatch):
+    from app.models import CallRecordUpsert
+
+    settings.admin_email = member("platform")["email"]
+    settings.admin_password = member("platform")["password"]
+    teler = SimpleNamespace(
+        initiate=AsyncMock(return_value=SimpleNamespace(id="outbound-demo")),
+        transfer_call=AsyncMock(),
+        mute=AsyncMock(),
+        play=AsyncMock(),
+        dtmf=AsyncMock(),
+        list_legs=AsyncMock(return_value=[]),
+        hangup=AsyncMock(),
+    )
+    assigned = "+12025550178"
+
+    @asynccontextmanager
+    async def fake(config):
+        assert config.teler_from_number == assigned
+        yield teler
+
+    monkeypatch.setattr(ops_router, "open_teler_client", fake)
+    with TestClient(create_app(settings)) as tc:
+        owner = register(tc, "founder")
+        assert tc.post(TEAM, json=member("caller")).status_code == 201
+        platform = sign_in(tc, "platform")
+        assert (
+            platform["tenant_id"] == 1 and platform["role"] == "admin" and platform["is_superadmin"]
+        )
+        assert tc.get(ADMIN).is_success
+        update = tc.patch(
+            ADMIN + "/" + str(owner["tenant_id"]),
+            json={"managed_did_number": assigned, "status": "active", "notes": "platform only"},
+        )
+        assert update.status_code == 200
+        identity = sign_in(tc, "caller")
+        assert identity["role"] == "agent" and not identity["is_superadmin"]
+        assert "platform only" not in str(identity)
+        call = tc.post(OPS + "/calls/outbound", json={"to_number": "+12025550101"})
+        assert call.status_code == 200 and call.json()["from_number"] == assigned
+        db = tc.app.state.database.for_tenant(owner["tenant_id"])
+        assert tc.app.state.database.list_calls() == []
+        db.upsert_call(
+            CallRecordUpsert(
+                id="outbound-demo", direction="outbound", recording_url="https://example.test/rec"
+            )
+        )
+        base = OPS + "/calls/outbound-demo/"
+        session = SimpleNamespace(send_text=AsyncMock())
+        tc.app.state.live_sessions[(db.tenant_id, "outbound-demo")] = session
+        assert tc.get(base + "recording").is_success and tc.get(base + "legs").is_success
+        for action, data in [
+            ("whisper", {"message": "Use short phrases"}),
+            ("mute", {"leg_id": "cl_one"}),
+            ("play", {"media_url": "https://example.test/a"}),
+            ("dtmf", {"digits": "1"}),
+            ("transfer", {"target_number": "+12025550102"}),
+            ("hangup", {}),
+        ]:
+            assert tc.post(base + action, json=data).is_success
+        session.send_text.assert_awaited_once()
+        for method in vars(teler).values():
+            method.assert_awaited_once()
+
+
+def test_byo_vault_masking_and_owner_only_writes(client, settings, caplog):
+    import secrets
+
+    from cryptography.fernet import Fernet
+
+    from app.services.secrets_vault import SECRET_FIELDS, VaultError, unseal
+
+    profile = register(client, "vault", "byo_frejun")
+    db = client.app.state.database.for_tenant(profile["tenant_id"])
+    url = OPS + "/telephony"
+    credentials = {key: secrets.token_urlsafe() for key in SECRET_FIELDS}
+    payload = {
+        **credentials,
+        "byo_teler_from_number": "+12025550144",
+        "teler_mode": "sip_trunk",
+        "sip_domain": "pbx.example.test",
+        "sip_username": "desk",
+        "sip_auth_mode": "credentials",
+        "sip_uri": "sip:desk@pbx.example.test",
+        "sip_transport": "tls",
+        "sip_handoff_uri": "sip:help@pbx.example.test",
+    }
+    settings.app_encryption_key = Fernet.generate_key().decode()
+    saved = client.put(url, json=payload)
+    assert saved.status_code == 200
+    assert saved.json()["flow_url"].endswith("/t/clinic-group/flow")
+    assert client.put(url, json={"sip_transport": "tcp"}).is_success
+    result = client.get(url)
+    assert result.json()["sip_transport"] == "tcp"
+    stored = db.route()
+    bad = client.put(url, json={**payload, "sip_transport": "invalid"})
+    assert bad.status_code == 422
+    for key in SECRET_FIELDS:
+        assert stored[key] and stored[key] != credentials[key]
+        assert unseal(settings, db.tenant_id, key, stored[key]) == credentials[key]
+        assert result.json()[key + "_configured"] and result.json()[key + "_hint"]
+        assert key not in result.json()
+        assert credentials[key] not in result.text + saved.text + bad.text + caplog.text
+    with pytest.raises(VaultError):
+        unseal(settings, 1, "sip_password", stored["sip_password"])
+    with pytest.raises(VaultError):
+        unseal(settings, db.tenant_id, "byo_gemini_api_key", stored["sip_password"])
+    assert client.put(url, json={"sip_password": ""}).json()["sip_password_configured"] is False
+    assert client.put(url, json={"managed_did_number": "+12025550144"}).status_code == 422
+    assert client.post(TEAM, json=member("viewer", "admin")).is_success
+    sign_in(client, "viewer")
+    assert client.get(url).is_success
+    assert client.put(url, json=payload).status_code == 403
+    assert client.get(url).json()["sip_password_configured"] is False
+
+
+def test_missing_production_vault_key_fails_closed(settings):
+    import secrets
+
+    settings.environment = "production"
+    settings.app_encryption_key = ""
+    with TestClient(create_app(settings), base_url="https://example.test") as tc:
+        register(tc, "prod", "byo_frejun")
+        value = secrets.token_urlsafe()
+        url = OPS + "/telephony"
+        result = tc.put(url, json={"byo_teler_api_key": value, "sip_username": "unused"})
+        assert result.status_code == 503 and value not in result.text
+        public = tc.get(url).json()
+        assert not public["byo_teler_api_key_configured"] and not public["sip_username"]
+        settings.app_encryption_key = "invalid"
+        assert tc.put(url, json={"sip_password": value}).status_code == 503
+
+
+def test_byo_controls_recordings_and_recovery_use_workspace_credentials(
+    client, settings, monkeypatch
+):
+    import secrets
+    from unittest.mock import Mock
+
+    from app.services.playbook_generator import GenerationError
+    from app.services.teler_client import TelerClient
+
+    profile = register(client, "custom", "byo_frejun")
+    db = client.app.state.database.for_tenant(profile["tenant_id"])
+    route = {
+        key: secrets.token_urlsafe()
+        for key in ("byo_teler_api_key", "byo_teler_webhook_secret", "byo_gemini_api_key")
+    }
+    route.update(
+        byo_teler_from_number="+12025550143",
+        teler_mode="sip_trunk",
+        sip_handoff_uri="sip:help@pbx.example.test",
+    )
+    assert client.put(OPS + "/telephony", json=route).is_success
+    assert client.get(OPS + "/runtime").json()["webhooks_url"].endswith("/t/clinic-group/webhooks")
+    generate = Mock(side_effect=GenerationError("offline"))
+    monkeypatch.setattr(ops_router, "generate_playbook", generate)
+    assert (
+        client.post(
+            OPS + "/playbooks/generate", json={"prompt": "Book visits at our clinic"}
+        ).status_code
+        == 502
+    )
+    assert generate.call_args.args[0] == route["byo_gemini_api_key"]
+    create = AsyncMock(return_value=SimpleNamespace(id="byo_call"))
+    calls = SimpleNamespace(
+        create=create, list_legs=AsyncMock(return_value=SimpleNamespace(data=[]))
+    )
+    operations = SimpleNamespace(transfer=AsyncMock())
+    mutations = SimpleNamespace(
+        hangup=AsyncMock(), mute=AsyncMock(), play=AsyncMock(), dtmf=AsyncMock()
+    )
+    recording = AsyncMock(return_value=SimpleNamespace(url="https://example.test/signed"))
+    sdk = SimpleNamespace(
+        voice=SimpleNamespace(calls=calls, operations=operations, mutations=mutations),
+        recordings=SimpleNamespace(retrieve=recording),
+    )
+
+    @asynccontextmanager
+    async def mock_provider(config):
+        assert config.teler_api_key == route["byo_teler_api_key"]
+        assert config.gemini_api_key == route["byo_gemini_api_key"]
+        assert config.teler_from_number == route["byo_teler_from_number"]
+        yield TelerClient(sdk, config)
+
+    monkeypatch.setattr(ops_router, "open_teler_client", mock_provider)
+    lead = client.post(OPS + "/leads", json={"name": "Test", "phone": "+12025550101"}).json()
+    path = OPS + "/leads/" + str(lead["id"]) + "/recover"
+    assert client.post(path).is_success
+    assert create.await_args.kwargs["status_callback_url"].endswith("/t/clinic-group/webhooks")
+    assert create.await_args.kwargs["flow_url"].endswith("/t/clinic-group/flow")
+    assert client.post(path).status_code == 429
+    assert (
+        client.post(OPS + "/calls/outbound", json={"to_number": "+12025550101"}).status_code == 429
+    )
+    create.assert_awaited_once()
+    db.record_call_event("byo_call", "webhook.recording.completed", {"recording_id": "rec_byo"})
+    base = OPS + "/calls/byo_call/"
+    assert client.get(base + "recording").json()["recording_url"] == "https://example.test/signed"
+    recording.assert_awaited_once_with("rec_byo")
+    assert client.get(base + "legs").is_success
+    for action, data in [
+        ("play", {"media_url": "https://example.test/clip"}),
+        ("mute", {"leg_id": "leg"}),
+        ("dtmf", {"digits": "1"}),
+        ("transfer", {}),
+        ("hangup", {}),
+    ]:
+        assert client.post(base + action, json=data).is_success
+    assert operations.transfer.await_args.kwargs["target"] == {
+        "kind": "sip",
+        "uri": route["sip_handoff_uri"],
+    }
+    for method in vars(mutations).values():
+        method.assert_awaited_once()
+    assert not db.usage()[0]
+    with db.connect() as conn:
+        conn.execute("""UPDATE tenants SET monthly_minute_cap=1,minutes_used_this_month=1
+                       WHERE id=current_tenant()""")
+    assert client.post(path).status_code == 429
+    create.assert_awaited_once()
+    assert settings.teler_api_key != route["byo_teler_api_key"]
+
+
+def test_team_reset_roles_isolation_and_revocation(client, caplog):
+    import secrets
+
+    from app.services.auth import COOKIE
+
+    owner = register(client, "first-owner")
+    manager = client.post(TEAM, json=member("lead", "admin")).json()
+    agent = client.post(TEAM, json=member("desk")).json()
+    owner_url, manager_url, agent_url = [
+        f"{TEAM}/{user['id']}" for user in (owner, manager, agent)
+    ]
+    reset = {"password": secrets.token_urlsafe()}
+    assert client.patch(owner_url, json=reset).status_code == 403
+    assert client.patch(agent_url, json={**reset, "role": "owner"}).status_code == 403
+    for value in ("short", "       a", " " * 9):
+        assert client.patch(agent_url, json={"password": value}).status_code == 422
+    client.cookies.clear()
+    sign_in(client, "desk")
+    assert client.patch(agent_url, json=reset).status_code == 403
+    old_agent = client.cookies[COOKIE]
+    client.cookies.clear()
+    sign_in(client, "lead")
+    old_manager = client.cookies[COOKIE]
+    assert client.patch(owner_url, json=reset).status_code == 403
+    assert client.patch(manager_url, json=reset).status_code == 403
+    assert client.patch(agent_url, json={**reset, "role": "admin"}).status_code == 403
+    changed = client.patch(agent_url, json=reset)
+    assert changed.json() == agent and "password" not in changed.text
+    assert reset["password"] not in changed.text + caplog.text
+    assert client.get(AUTH + "/me").json()["id"] == manager["id"]
+    client.cookies.clear()
+    client.cookies.set(COOKIE, old_agent)
+    assert client.get(OPS + "/summary").status_code == 401
+    client.cookies.clear()
+    login = {"email": agent["email"], "password": member("desk")["password"]}
+    assert client.post(AUTH + "/login", json=login).status_code == 401
+    assert client.post(AUTH + "/login", json={**login, **reset}).is_success
+    client.cookies.clear()
+    register(client, "elsewhere")
+    assert client.patch(manager_url, json=reset).status_code == 404
+    sign_in(client, "first-owner")
+    assert client.patch(manager_url, json={"password": secrets.token_urlsafe()}).json() == manager
+    assert client.patch(agent_url, json={"password": secrets.token_urlsafe()}).json() == agent
+    client.cookies.clear()
+    client.cookies.set(COOKIE, old_manager)
+    assert client.get(AUTH + "/me").status_code == 401
+
+
+def test_explicit_vault_key_status_survives_key_loss(client, settings):
+    import secrets
+
+    from cryptography.fernet import Fernet
+
+    register(client, "preflight", "byo_frejun")
+    url = OPS + "/telephony"
+    runtime = OPS + "/runtime"
+
+    def check(expected):
+        for endpoint in (url, runtime):
+            result = client.get(endpoint)
+            assert result.status_code == 200
+            assert result.json()["vault_key_configured"] is expected
+            if settings.app_encryption_key:
+                assert settings.app_encryption_key not in result.text
+
+    settings.app_encryption_key = ""
+    check(False)
+    settings.app_encryption_key = Fernet.generate_key().decode()
+    check(True)
+    saved = client.put(url, json={"byo_teler_api_key": secrets.token_urlsafe()})
+    assert saved.json()["vault_key_configured"] is True
+    settings.environment = "production"
+    for value in ("", "invalid-key-format"):
+        settings.app_encryption_key = value
+        check(False)
+        assert not client.get(runtime).json()["ready_for_calls"]
+        assert client.put(url, json={"sip_password": secrets.token_urlsafe()}).status_code == 503

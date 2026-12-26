@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import re
 import time
 from contextlib import asynccontextmanager
@@ -16,13 +17,12 @@ from google import genai
 from starlette.concurrency import run_in_threadpool
 
 from app.models import CallRecordUpsert, PlaybookOut
-from app.seed import seed_defaults
 from app.services.audio_codec import PCMResampler
 from app.services.event_hub import get_event_hub
-from app.services.teler_client import open_teler_client
+from app.services.teler_client import open_teler_client, resolve_settings
 from app.services.voice_provider import GeminiLiveProvider
 from app.services.voice_tools import VoiceTools, commitments
-from app.services.webhook_security import valid_media_token
+from app.services.webhook_security import media_tenant, valid_media_token
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +157,8 @@ class StreamTelemetry:
 
     interval = 0.15
 
-    def __init__(self, hub, call_id: str):
+    def __init__(self, hub, call_id: str, tenant_id: int = 1):
+        self.tenant_id = tenant_id
         self.hub = hub
         self.call_id = call_id
         self.timer: asyncio.TimerHandle | None = None
@@ -182,7 +183,10 @@ class StreamTelemetry:
             levels[f"{side}_rms"] = mean_square**0.5 / 32768
             self.energy[side] = 0.0
             self.count[side] = 0
-        self.hub.publish({"type": "stream.telemetry", "call_id": self.call_id, "data": levels})
+        self.hub.publish(
+            {"type": "stream.telemetry", "call_id": self.call_id, "data": levels},
+            tenant_id=self.tenant_id,
+        )
         self.timer = asyncio.get_running_loop().call_later(self.interval, self._tick)
 
     def _tick(self):
@@ -227,13 +231,15 @@ async def caller_audio(ws, session, stream_id, telemetry):
 
 
 async def bridge(ws: WebSocket):
-    settings = ws.app.state.settings
-    secret = settings.teler_webhook_secret
     tokens = ws.query_params.getlist("token")
-    if secret and len(tokens) != 1:
+    if len(tokens) > 1:
+        raise ValueError("Duplicate media token")
+    tenant_id = media_tenant(tokens[0]) if tokens else 1
+    db = ws.app.state.database.for_tenant(tenant_id)
+    settings = await run_in_threadpool(resolve_settings, db, ws.app.state.settings)
+    secret = settings.teler_webhook_secret
+    if (secret and not tokens) or (not secret and (tokens or settings.is_production())):
         raise ValueError("Invalid media token")
-    db = ws.app.state.database
-    hub = get_event_hub(ws.app)
     start = await frame(ws)
     data = start.get("data", {})
     call_id, stream_id = start.get("call_id"), start.get("stream_id")
@@ -249,12 +255,25 @@ async def bridge(ws: WebSocket):
     ):
         raise ValueError("Invalid start")
 
-    if secret and not valid_media_token(secret, tokens[0], call_id):
+    if secret and not valid_media_token(secret, tokens[0], call_id, tenant_id):
         raise ValueError("Invalid media token")
+    await run_in_threadpool(db.admit, call_id, "media")
+    try:
+        await _run_stream(ws, settings, db, call_id, stream_id)
+    finally:
+        await run_in_threadpool(db.release, call_id)
+
+
+async def _run_stream(ws, settings, db, call_id, stream_id):
+    hub = get_event_hub(ws.app)
+    session_key = call_id if db.tenant_id == 1 else (db.tenant_id, call_id)
 
     async def record(kind, payload):
         row = await run_in_threadpool(db.record_call_event, call_id, kind, payload)
-        hub.publish({"id": row.id, "call_id": call_id, "type": kind, "data": payload})
+        hub.publish(
+            {"id": row.id, "call_id": call_id, "type": kind, "data": payload},
+            tenant_id=db.tenant_id,
+        )
 
     loop = asyncio.get_running_loop()
 
@@ -271,6 +290,7 @@ async def bridge(ws: WebSocket):
                     "playbook_slug": task.playbook_slug,
                 },
             },
+            db.tenant_id,
         )
 
     async with open_teler_client(settings) as teler:
@@ -280,7 +300,16 @@ async def bridge(ws: WebSocket):
             raise ValueError("Inactive call")
 
         def prepare():
-            seed_defaults(db)
+            if db.route()["billing_mode"] == "managed":
+                numbers = [remote.to_number, remote.from_number]
+                if remote.direction == "outbound":
+                    numbers.reverse()
+                # Recheck the provider-owned numbers even for sandbox sessions.
+                actual = db.managed_route(numbers, call_id)
+                if actual.tenant_id != db.tenant_id:
+                    raise ValueError("Wrong workspace")
+            if db.tenant()["status"] != "active":
+                raise ValueError("Inactive workspace")
             call_row = db.upsert_call(
                 CallRecordUpsert(
                     id=call_id,
@@ -293,7 +322,9 @@ async def bridge(ws: WebSocket):
             tools = VoiceTools(db, call_id, on_task=task_created)
             playbook = db.get_playbook(call_row.playbook_slug)
             handoff_target = (
-                playbook.handoff_number.strip() or settings.human_handoff_number.strip()
+                settings.sip_handoff_uri
+                or playbook.handoff_number.strip()
+                or settings.human_handoff_number.strip()
             )
             prompt = build_instruction(playbook, allow_handoff=playbook.allow_human_handoff)
             opening_prompt = build_opening_prompt(playbook.greeting, playbook.language_code)
@@ -316,37 +347,43 @@ async def bridge(ws: WebSocket):
             handoff_target,
             allow_handoff,
         ) = await run_in_threadpool(prepare)
-        async with open_voice(
-            settings, prompt, voice_name=voice_name, language_code=language_code
-        ) as session:
-            sessions = ws.app.state.live_sessions
-            if call_id in sessions:
-                raise ValueError("Call already has an active media session")
-            sessions[call_id] = session
-            try:
-                await record(
-                    "stream.started",
-                    {
-                        "stream_id": stream_id,
-                        "voice_name": voice_name,
-                        "language_code": language_code,
-                    },
-                )
-                await relay(
-                    ws,
-                    session,
-                    stream_id,
-                    tools,
-                    teler,
-                    handoff_target,
-                    allow_handoff,
-                    record,
-                    turn_delay_ms=settings.outbound_turn_delay_ms,
-                    opening_prompt=opening_prompt,
-                )
-            finally:
-                sessions.pop(call_id, None)
-                await record("stream.closed", {"stream_id": stream_id})
+        connected_at = None
+        try:
+            async with open_voice(
+                settings, prompt, voice_name=voice_name, language_code=language_code
+            ) as session:
+                sessions = ws.app.state.live_sessions
+                if session_key in sessions:
+                    raise ValueError("Call already has an active media session")
+                connected_at = time.monotonic()
+                sessions[session_key] = session
+                try:
+                    await record(
+                        "stream.started",
+                        {
+                            "stream_id": stream_id,
+                            "voice_name": voice_name,
+                            "language_code": language_code,
+                        },
+                    )
+                    await relay(
+                        ws,
+                        session,
+                        stream_id,
+                        tools,
+                        teler,
+                        handoff_target,
+                        allow_handoff,
+                        record,
+                        turn_delay_ms=settings.outbound_turn_delay_ms,
+                        opening_prompt=opening_prompt,
+                    )
+                finally:
+                    sessions.pop(session_key, None)
+                    await record("stream.closed", {"stream_id": stream_id})
+        finally:
+            elapsed = math.ceil(time.monotonic() - connected_at) if connected_at is not None else 0
+            await run_in_threadpool(db.close_media, call_id, elapsed)
 
 
 async def relay(
@@ -365,7 +402,7 @@ async def relay(
     pending = asyncio.Queue(maxsize=32)
     cancelled = set()
     results = {}
-    telemetry = StreamTelemetry(get_event_hub(ws.app), tools.call.id)
+    telemetry = StreamTelemetry(get_event_hub(ws.app), tools.call.id, tools.db.tenant_id)
     turn = AgentTurn()
 
     def finish_turn():

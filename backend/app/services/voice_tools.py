@@ -154,7 +154,8 @@ class VoiceTools:
         if isinstance(args, Reschedule):
             with self.db.connect() as conn:
                 owned = conn.execute(
-                    "SELECT 1 FROM appointments WHERE id=? AND playbook_slug=? AND caller_phone=?",
+                    "SELECT 1 FROM appointments WHERE tenant_id=current_tenant() "
+                    "AND id=? AND playbook_slug=? AND caller_phone=?",
                     (args.appointment_id, slug, self.phone),
                 ).fetchone()
             if not owned:

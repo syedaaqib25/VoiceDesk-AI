@@ -5,26 +5,19 @@ import type { RuntimeStatus, WebhookReceipt } from "@/lib/types";
 
 interface WebhooksPanelProps {
   receipts: WebhookReceipt[];
+  hideEndpoints?: boolean;
   runtime?: RuntimeStatus | null;
 }
 
-export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
+export function WebhooksPanel({ receipts, runtime, hideEndpoints }: WebhooksPanelProps) {
   const [search, setSearch] = useState("");
-  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const term = search.trim().toLowerCase();
   const matches = receipts.filter((r) =>
     (r.event_id + " " + r.event_type).toLowerCase().includes(term)
   );
 
-  async function copyEndpoint(label: string, value: string) {
-    if (!value || typeof navigator === "undefined" || !navigator.clipboard) return;
-    await navigator.clipboard.writeText(value);
-    setCopiedUrl(label);
-    setTimeout(() => setCopiedUrl(null), 1500);
-  }
-
   return (
-    <div className="flex flex-col gap-5">
+    <div className="webhook-panel">
       {runtime && (
         <section
           aria-label="Deployment integration readiness"
@@ -33,10 +26,10 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
             <div>
               <h2 className="text-base font-medium text-[var(--text-primary)]">
-                Deployment &amp; Telephony Endpoints
+                {hideEndpoints ? "Connection status" : "Deployment & Telephony Endpoints"}
               </h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Live credential checks and FreJun Voice App callback URLs from backend configuration.
+                {hideEndpoints ? "Current deployment checks for this workspace." : "Check the connection settings and copy the callback URLs into your FreJun Voice App."}
               </p>
             </div>
             <span
@@ -54,7 +47,7 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
             </span>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div className="readiness-grid">
             {[
               { label: "Teler API Key", ok: runtime.teler_api_configured },
               { label: "Webhook HMAC Secret", ok: runtime.webhook_secret_configured },
@@ -67,7 +60,7 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
             ].map((item) => (
               <div
                 key={item.label}
-                className="rounded border border-[var(--border-subtle)] bg-[var(--surface-base)] px-3 py-2"
+                className="readiness-item"
               >
                 <div className="text-[var(--text-muted)]">{item.label}</div>
                 <div
@@ -80,31 +73,7 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
             ))}
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            {[
-              { key: "flow", label: "Incoming Call URL", value: runtime.flow_url },
-              { key: "webhooks", label: "Call Status URL", value: runtime.webhooks_url },
-            ].map((ep) => (
-              <div
-                key={ep.key}
-                className="flex items-center justify-between gap-2 rounded border border-[var(--border-subtle)] bg-[var(--surface-base)] px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <div className="text-[var(--text-muted)]">{ep.label}</div>
-                  <div className="font-mono text-[var(--text-primary)] truncate">{ep.value}</div>
-                </div>
-                <button
-                  type="button"
-                  aria-label={`Copy ${ep.label}`}
-                  onClick={() => void copyEndpoint(ep.key, ep.value)}
-                  className="h-7 px-2 rounded border border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0"
-                >
-                  {copiedUrl === ep.key ? <Check size={13} /> : <Copy size={13} />}
-                  <span>{copiedUrl === ep.key ? "Copied" : "Copy"}</span>
-                </button>
-              </div>
-            ))}
-          </div>
+          {!hideEndpoints && <EndpointLinks urls={runtime} />}
         </section>
       )}
 
@@ -112,7 +81,7 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
         <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <div>
             <h2 className="text-base font-medium text-[var(--text-primary)]">
-              HMAC-SHA256 Webhook Audit Log ({receipts.length})
+              HMAC-SHA256 Webhook Audit Log <span className="row-count">{receipts.length}</span>
             </h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
               Deduplicated by X-Teler-Event-Id and verified against X-Teler-Timestamp + X-Teler-Signature.
@@ -147,7 +116,7 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
           </p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="ledger-table audit-table" aria-label="Webhook deliveries">
               <thead>
                 <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
                   <th className="py-2.5 px-4 font-normal">Event ID</th>
@@ -181,7 +150,7 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
                       </span>
                     </td>
                     <td className="py-3 px-4 font-mono text-[var(--text-muted)] text-right num">
-                      {row.received_at}
+                      <time dateTime={row.received_at}>{row.received_at.replace("T", " ")}</time>
                     </td>
                   </tr>
                 ))}
@@ -192,4 +161,49 @@ export function WebhooksPanel({ receipts, runtime }: WebhooksPanelProps) {
       </div>
     </div>
   );
+}
+
+export function EndpointLinks({ urls }: { urls: { flow_url: string; webhooks_url: string } }) {
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [error, setError] = useState(false);
+
+  async function copyEndpoint(label: string, value: string) {
+    setError(false);
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedUrl(label);
+      setTimeout(() => setCopiedUrl(null), 1500);
+    } catch {
+      setError(true);
+    }
+  }
+
+  return <>
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+      {[
+        { key: "flow", label: "Incoming Call URL", value: urls.flow_url },
+        { key: "webhooks", label: "Call Status URL", value: urls.webhooks_url },
+      ].map((ep) => (
+        <div
+          key={ep.key}
+          className="flex items-center justify-between gap-2 rounded border border-[var(--border-subtle)] bg-[var(--surface-base)] px-3 py-2"
+        >
+          <div className="min-w-0">
+            <div className="text-[var(--text-muted)]">{ep.label}</div>
+            <div title={ep.value} className="font-mono text-[var(--text-primary)] break-all">{ep.value || "—"}</div>
+          </div>
+          <button
+            type="button"
+            aria-label={`Copy ${ep.label}`}
+            onClick={() => void copyEndpoint(ep.key, ep.value)}
+            className="h-7 px-2 rounded border border-[var(--border-strong)] bg-[var(--surface-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0"
+          >
+            {copiedUrl === ep.key ? <Check size={13} /> : <Copy size={13} />}
+            <span>{copiedUrl === ep.key ? "Copied" : "Copy"}</span>
+          </button>
+        </div>
+      ))}
+    </div>
+    {error && <p role="alert">Clipboard unavailable. Select the URL to copy it manually.</p>}
+  </>;
 }
